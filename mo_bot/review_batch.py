@@ -6,12 +6,19 @@ from pathlib import Path
 import time
 
 from .artifacts import scratch_env
-from .codex import SCHEMA, SourceChanged, broken_session
+from .codex import (
+    SCHEMA,
+    SourceChanged,
+    broken_session,
+    model_policy_rejection,
+    poisoned_session,
+)
 from .remote import CleanupPending
 from .validation import prepare as prepare_validation
 
 
 LOG = logging.getLogger("mo-bot")
+REVIEW_BUDGET_EXHAUSTED = "review execution budget exhausted"
 BATCH_SCHEMA = {
     "type": "object",
     "properties": {"completed_job_ids": {"type": "array", "items": {"type": "string"}}},
@@ -122,9 +129,11 @@ class ReviewBatch:
         )
         # Membership is durable before turn/start; restart can recover each member
         # without replaying a sibling that already reached publication.
+        deadline = time.time() + s.config.job_timeout_seconds
         with s.store.db:
             for item, source in zip(items, (slot["id"], source_slot)):
                 data = json.loads(item["job"]["data"])
+                data.setdefault("review_deadline_at", deadline)
                 data["review_batch"] = {
                     "job_ids": keys,
                     "directory": str(directory),
@@ -182,6 +191,10 @@ class ReviewBatch:
             state, message = "queued", "paused by operator"
         elif job["state"] == "canceling":
             state, message = "superseded", job["error"] or str(error)
+        elif model_policy_rejection(str(error)):
+            state, message = "failed", str(error)
+        elif s.review_budget_expired(job):
+            state, message = "failed", REVIEW_BUDGET_EXHAUSTED
         else:
             state = (
                 "queued"
@@ -219,6 +232,9 @@ class ReviewBatch:
             job = s.store.job(member)
             if job["state"] not in ("reviewing", "canceling"):
                 continue
+            if error and model_policy_rejection(str(error)):
+                self.settle_error(job, error)
+                continue
             admission = s.admission.get(str(job["pr"]), {})
             if job["state"] == "canceling" or (
                 admission.get("head") == job["head"]
@@ -250,10 +266,17 @@ class ReviewBatch:
                 reset |= isinstance(exc, SourceChanged)
         if not turn.completed:
             return
-        if reset or (error and broken_session(str(error))):
+        poisoned = bool(error and poisoned_session(str(error)))
+        if reset or (error and (broken_session(str(error)) or poisoned)):
             s.store.slot_update(
                 slot_id, session_id=None, ready=0, generation=slot["generation"] + 1
             )
+            if poisoned:
+                LOG.warning(
+                    "batch session retired after non-resumable failure slot=%s: %s",
+                    slot_id,
+                    str(error)[:200],
+                )
         else:
             s.store.slot_update(slot_id, ready=1)
         turn.release()

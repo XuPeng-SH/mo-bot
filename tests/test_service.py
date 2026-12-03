@@ -9,9 +9,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from mo_bot.config import Config, ModelFallback
-from mo_bot.service import Service
+from mo_bot.service import REVIEW_BUDGET_EXHAUSTED, Service
 from mo_bot.store import Store
 from mo_bot.github import GitHub, marker
+from mo_bot.remote import CleanupPending
 from mo_bot.rpc import Events
 
 
@@ -54,7 +55,8 @@ class TestWorkflow(unittest.TestCase):
         self.gh.find_comment.return_value = None
         self.gh.find_review.return_value = None
 
-        def submit_review(job, event, text):
+        def submit_review(job, event, text, *, before_post):
+            before_post()
             review = {"id": 100}
             self.gh.find_review.return_value = review
             return review
@@ -225,6 +227,43 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual((directory / "events.jsonl").read_text(), "evidence")
         self.service.refresh_status()
         self.assertEqual(self.service.status["scratch_cleanup"]["removed"], 1)
+
+    def test_low_disk_blocks_dispatch_and_reports_recovery_once(self):
+        job = self.job()
+        self.service.config = replace(self.config, minimum_free_gib=1)
+        self.service.backend = Mock(dead=False)
+        self.service.next_scan = float("inf")
+        self.service.eligible.add(job["id"])
+        low = Mock(free=100)
+        sufficient = Mock(free=2 * 1024**3)
+        with (
+            patch(
+                "mo_bot.service.shutil.disk_usage", side_effect=[low, low, sufficient]
+            ),
+            patch("mo_bot.service.LOG.warning") as warning,
+            patch("mo_bot.service.LOG.info") as info,
+            patch.object(self.service.artifacts, "due", return_value=False),
+            patch.object(self.service, "poll_discovery"),
+            patch.object(self.service.worker, "poll"),
+        ):
+            self.service.tick()
+            self.service.tick()
+            self.service.refresh_status()
+            item = next(j for j in self.service.status["jobs"] if j["id"] == job["id"])
+            self.assertFalse(item["dispatchable"])
+            self.assertEqual(item["wait_reason"], "insufficient disk space")
+            self.assertEqual(self.service.status["disk_space"]["free_bytes"], 100)
+            self.assertTrue(
+                any(
+                    a["kind"] == "disk_space_low" for a in self.service.status["alerts"]
+                )
+            )
+            warning.assert_called_once_with("dispatch paused: insufficient disk space")
+            self.service.dispatch_control["paused"] = True
+            self.service.tick()
+            self.service.refresh_status()
+            self.assertFalse(self.service.status["disk_space"]["dispatch_blocked"])
+            info.assert_called_once_with("dispatch resumed: sufficient disk space")
 
     def test_backend_reconnect_backoff_does_not_prevent_scratch_cleanup(self):
         job = self.job()
@@ -546,8 +585,11 @@ class TestWorkflow(unittest.TestCase):
             )
             self.assertEqual(self.store.job(job["id"])["state"], "queued")
             self.assertIn(job["id"], self.service.eligible)
-        # Force does not make a frozen review valid after its PR head changes.
-        self.service.scan({"heads": {"1": "b" * 40}, "candidates": [], "admission": {}})
+        changed = {"heads": {"1": "b" * 40}, "candidates": [], "admission": {}}
+        self.service.scan(changed)
+        self.assertEqual(self.store.job(job["id"])["state"], "queued")
+        self.gh.pr.return_value["head"] = {"sha": "b" * 40}
+        self.service.scan(changed)
         self.assertEqual(self.store.job(job["id"])["state"], "superseded")
 
     def test_force_admits_wip_draft_and_publishes_despite_policy_wait(self):
@@ -579,6 +621,75 @@ class TestWorkflow(unittest.TestCase):
         self.gh.submit_review.assert_called_once()
         self.assertEqual(self.store.job(job["id"])["state"], "done")
 
+    def test_draft_blocks_automatic_review_launch_and_publication(self):
+        job = self.job()
+        self.store.update(
+            job["id"], metadata=json.dumps({**candidate(), "forced": False})
+        )
+        job = self.store.job(job["id"])
+        self.gh.pr.return_value = {**self.gh.pr.return_value, "draft": True}
+        self.service.launch(self.store.slots()[0], job)
+        current = self.store.job(job["id"])
+        self.assertEqual(current["state"], "queued")
+        self.assertEqual(current["error"], "draft")
+        self.workspace.prepare.assert_not_called()
+        self.gh.create_comment.assert_not_called()
+        self.store.update(job["id"], state="publishing")
+        self.service.publish(self.store.job(job["id"]))
+        self.gh.submit_review.assert_not_called()
+        current = self.store.job(job["id"])
+        self.assertEqual(current["state"], "publishing")
+        self.assertEqual(current["error"], "draft")
+
+    def test_draft_interrupts_automatic_review_and_resumes_when_ready(self):
+        job = self.job()
+        self.store.update(
+            job["id"],
+            metadata=json.dumps({**candidate(), "forced": False}),
+            state="reviewing",
+            slot_id=0,
+            attempts=99,
+        )
+        turn = Mock(completed=True, model="fake", effort="xhigh")
+        turn.result.side_effect = RuntimeError("draft")
+        self.service.turns[0] = (turn, job["id"])
+        self.service.scan(
+            {
+                "heads": {"1": job["head"]},
+                "candidates": [],
+                "admission": {
+                    "1": {
+                        "head": job["head"],
+                        "reason": "draft",
+                        "state": "excluded",
+                    }
+                },
+            }
+        )
+        turn.stop.assert_called_once()
+        self.assertNotIn(job["id"], self.service.eligible)
+        self.service.finish(0, turn, job["id"])
+        current = self.store.job(job["id"])
+        self.assertEqual(current["state"], "queued")
+        self.assertEqual(current["error"], "draft")
+        self.service.scan(
+            {
+                "heads": {"1": job["head"]},
+                "candidates": [candidate()],
+                "admission": {
+                    "1": {
+                        "head": job["head"],
+                        "reason": "own-unreviewed",
+                        "state": "candidate",
+                    }
+                },
+            }
+        )
+        self.assertIn(job["id"], self.service.eligible)
+        current = self.store.job(job["id"])
+        self.assertIsNone(current["error"])
+        self.assertEqual(current["retry_at"], 0)
+
     def test_force_is_not_a_duplicate_review_override(self):
         self.gh.api.return_value = self.gh.pr.return_value
         first = self.service.command("enqueue", {"pr": 1, "force": True})
@@ -587,6 +698,35 @@ class TestWorkflow(unittest.TestCase):
         self.assertFalse(second["enqueued"])
         self.assertEqual(first["job"]["id"], second["job"]["id"])
         self.assertEqual(len(self.store.jobs()), 1)
+
+    def test_forced_review_checks_live_pr_when_snapshot_is_stale(self):
+        self.gh.api.return_value = self.gh.pr.return_value
+        job = self.service.command("enqueue", {"pr": 1, "force": True})["job"]
+        self.service.scan({"heads": {}, "candidates": []})
+        self.assertEqual(self.store.job(job["id"])["state"], "queued")
+        self.assertIn(job["id"], self.service.eligible)
+        self.gh.pr.return_value["state"] = "closed"
+        self.service.scan({"heads": {}, "candidates": []})
+        self.assertEqual(self.store.job(job["id"])["state"], "superseded")
+
+    def test_force_recovers_unclaimed_snapshot_supersession(self):
+        self.gh.api.return_value = self.gh.pr.return_value
+        job = self.service.command("enqueue", {"pr": 1, "force": True})["job"]
+        self.store.update(
+            job["id"], state="superseded", error="PR closed or head changed"
+        )
+        result = self.service.command("enqueue", {"pr": 1, "force": True})
+        self.assertTrue(result["enqueued"])
+        self.assertEqual(result["job"]["state"], "queued")
+        self.store.update(
+            job["id"],
+            state="superseded",
+            error="PR closed or head changed",
+            claim_attempted=1,
+        )
+        result = self.service.command("enqueue", {"pr": 1, "force": True})
+        self.assertFalse(result["enqueued"])
+        self.assertEqual(result["job"]["state"], "superseded")
 
     def test_merge_only_skipped_job_can_be_forced_without_replaying_remote_effects(
         self,
@@ -928,7 +1068,14 @@ class TestWorkflow(unittest.TestCase):
         self.store.update(job["id"], comment_id=99)
         old_dir = self.root / "old-turn"
         old_dir.mkdir()
-        (old_dir / "prompt.txt").write_text("Frozen review scope " + job["head"])
+        (old_dir / "review-prompt.txt").write_text(
+            f"Frozen review scope {job['head']} {old_dir}/evidence.json"
+        )
+        evidence = {"discussion_index": [{"body": "Unresolved question"}]}
+        (old_dir / "evidence.json").write_text(json.dumps(evidence))
+        (old_dir / "change.patch").write_text("diff")
+        deadline = time.time() + 200
+        self.store.update(job["id"], data=json.dumps({"review_deadline_at": deadline}))
         old = Mock(
             model="gpt-6.1-sol",
             effort="xhigh",
@@ -953,9 +1100,25 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(
             self.service.backend.start.call_args.args[0]["model"], "gpt-6-astra"
         )
-        self.assertIn(job["head"], self.service.backend.start.call_args.args[3])
+        _, directory, _, prompt, _ = self.service.backend.start.call_args.args
+        self.assertIn(job["head"], prompt)
+        self.assertIn(str(directory / "evidence.json"), prompt)
+        self.assertNotIn(str(old_dir / "evidence.json"), prompt)
+        self.assertEqual(
+            json.loads((directory / "evidence.json").read_text()), evidence
+        )
+        self.assertEqual((directory / "change.patch").read_text(), "diff")
         self.assertEqual(len(self.store.jobs()), 1)
-        self.assertEqual(self.store.job(job["id"])["comment_id"], 99)
+        current = self.store.job(job["id"])
+        self.assertEqual(current["comment_id"], 99)
+        self.assertEqual(json.loads(current["data"])["review_deadline_at"], deadline)
+        with self.assertRaisesRegex(
+            ValueError, "discussion-assessment.json is required"
+        ):
+            self.service.save_result(
+                current, self.store.slots()[0], assessment(current)
+            )
+        self.gh.submit_review.assert_not_called()
         self.gh.create_comment.assert_not_called()
         self.assertEqual(self.store.slots()[0]["session_id"], "thread-0")
         with self.assertRaises(ValueError):
@@ -965,7 +1128,9 @@ class TestWorkflow(unittest.TestCase):
         self.service.config = replace(
             self.config,
             model_fallbacks=(
-                ModelFallback(r"cyberPolicy", "gpt-6-luna", "max", restore_seconds=5),
+                ModelFallback(
+                    r"transient overload", "gpt-6-luna", "max", restore_seconds=5
+                ),
             ),
         )
         self.service.models = [
@@ -991,6 +1156,7 @@ class TestWorkflow(unittest.TestCase):
                 directory=directory,
                 session_id=slot["session_id"],
                 completed=False,
+                stopping_at=None,
                 error=None,
                 final=None,
                 schema=schema,
@@ -1001,10 +1167,14 @@ class TestWorkflow(unittest.TestCase):
 
         self.service.backend.start.side_effect = start_turn
         job = self.store.claim(0) if self.job() else None
-        message = '{"message":"upstream rejected by cyberPolicy"}'
+        message = '{"message":"transient overload"}'
         old_dir = self.root / f"old-error-{time.time_ns()}"
         old_dir.mkdir()
-        (old_dir / "prompt.txt").write_text("Frozen review scope " + job["head"])
+        (old_dir / "review-prompt.txt").write_text("Frozen review scope " + job["head"])
+        (old_dir / "evidence.json").write_text("{}")
+        self.store.update(
+            job["id"], data=json.dumps({"review_deadline_at": time.time() + 90})
+        )
         old = Mock(
             completed=True,
             error=message,
@@ -1017,6 +1187,94 @@ class TestWorkflow(unittest.TestCase):
         self.service.finish(0, old, job["id"])
         return job, old, self.service.turns[0][0]
 
+    def test_fallback_cleanup_pending_retains_the_review_lease(self):
+        self.service.config = replace(
+            self.config,
+            model_fallbacks=(ModelFallback("transient overload", "gpt-6-luna", "max"),),
+        )
+        self.service.models = [
+            {
+                "model": "gpt-6-luna",
+                "supportedReasoningEfforts": [{"reasoningEffort": "max"}],
+            }
+        ]
+        self.service.backend = Mock(dead=False)
+        job = self.job()
+        job = self.store.claim(0)
+        previous_data = {"review_deadline_at": time.time() + 90}
+        self.store.update(job["id"], data=json.dumps(previous_data))
+        directory = self.root / "fallback-cleanup"
+        directory.mkdir()
+        (directory / "review-prompt.txt").write_text("Frozen review scope")
+        (directory / "evidence.json").write_text("{}")
+        turn = Mock(completed=True, error="transient overload", directory=directory)
+        turn.result.side_effect = RuntimeError("transient overload")
+        turn.release.side_effect = [
+            CleanupPending("remote tools are still running"),
+            None,
+        ]
+        self.service.turns[0] = (turn, job["id"])
+
+        self.service.finish(0, turn, job["id"])
+        current = self.store.job(job["id"])
+        self.assertEqual((current["state"], current["slot_id"]), ("reviewing", 0))
+        self.assertEqual(json.loads(current["data"]), previous_data)
+        self.assertIs(self.service.turns[0][0], turn)
+        self.service.backend.start.assert_not_called()
+        self.assertEqual(list(self.service.job_dir(job).glob("model-fallback-*")), [])
+
+        self.service.finish(0, turn, job["id"])
+        self.assertEqual(turn.release.call_count, 2)
+        self.service.backend.start.assert_called_once()
+        self.assertEqual(self.store.job(job["id"])["state"], "reviewing")
+
+    def test_cyber_policy_failure_retires_session_without_retry_or_fallback(self):
+        self.service.config = replace(
+            self.config, model_fallbacks=(ModelFallback("cyberPolicy", "gpt-6-luna"),)
+        )
+        self.service.backend = Mock(dead=False)
+        job = self.job()
+        claimed = self.store.claim(0)
+        self.assertEqual(claimed["id"], job["id"])
+        slot = self.store.slots()[0]
+        self.assertEqual(slot["session_id"], "thread-0")
+        message = '{"message":"upstream rejected by cyberPolicy"}'
+        directory = self.root / f"policy-{time.time_ns()}"
+        directory.mkdir()
+        (directory / "prompt.txt").write_text("Frozen review scope " + claimed["head"])
+        turn = Mock(
+            completed=True,
+            error=message,
+            final=None,
+            schema=None,
+            directory=directory,
+        )
+        turn.result.side_effect = RuntimeError(message)
+        self.service.turns[0] = (turn, claimed["id"])
+        self.service.finish(0, turn, claimed["id"])
+
+        updated = self.store.slots()[0]
+        self.assertIsNone(updated["session_id"])
+        self.assertEqual(updated["generation"], slot["generation"] + 1)
+        current = self.store.job(claimed["id"])
+        self.assertEqual(current["state"], "failed")
+        self.assertIn("cyberPolicy", current["error"])
+        self.service.backend.start.assert_not_called()
+        for fresh in (False, True):
+            with self.assertRaisesRegex(ValueError, "blocked by model safety policy"):
+                self.service.command(
+                    "retry_job", {"job_id": claimed["id"], "fresh_session": fresh}
+                )
+        with self.assertRaisesRegex(ValueError, "blocked by model safety policy"):
+            self.service.command(
+                "retry_job",
+                {
+                    "job_id": claimed["id"],
+                    "fresh_session": True,
+                    "allow_model_policy_rejection": True,
+                },
+            )
+
     def test_matching_turn_error_switches_and_restores_on_deadline(self):
         job, old, fallback = self._begin_model_fallback()
         self.assertEqual(fallback.model, "gpt-6-luna")
@@ -1024,6 +1282,7 @@ class TestWorkflow(unittest.TestCase):
         current = self.store.job(job["id"])
         self.assertEqual(current["state"], "reviewing")
         self.assertEqual(current["attempts"], job["attempts"])
+        deadline = json.loads(current["data"])["review_deadline_at"]
         self.assertIsNone(current["error"])
         slot = self.store.slots()[0]
         self.assertEqual(slot["model"], "gpt-6-astra")
@@ -1045,7 +1304,9 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(restored.model, "gpt-6-astra")
         self.assertEqual(restored.effort, "xhigh")
         self.assertNotIn(0, self.service.model_recoveries)
-        self.assertEqual(self.store.job(job["id"])["state"], "reviewing")
+        current = self.store.job(job["id"])
+        self.assertEqual(current["state"], "reviewing")
+        self.assertEqual(json.loads(current["data"])["review_deadline_at"], deadline)
 
     def test_fallback_restore_does_not_interrupt_replaced_turn(self):
         job, _, _ = self._begin_model_fallback()
@@ -1059,9 +1320,9 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(self.service.backend.start.call_count, 1)
         self.assertNotIn(0, self.service.model_recoveries)
 
-    def test_second_cyber_policy_in_same_attempt_does_not_loop_fallback(self):
+    def test_second_transient_error_in_same_attempt_does_not_loop_fallback(self):
         job, _, fallback = self._begin_model_fallback()
-        message = '{"message":"upstream rejected by cyberPolicy"}'
+        message = '{"message":"transient overload"}'
         fallback.completed = True
         fallback.error = message
         fallback.final = None
@@ -1097,7 +1358,7 @@ class TestWorkflow(unittest.TestCase):
     def test_fallback_lookup_failure_requeues_completed_review(self):
         self.service.config = replace(
             self.config,
-            model_fallbacks=(ModelFallback(r"cyberPolicy", "gpt-6-luna"),),
+            model_fallbacks=(ModelFallback(r"transient overload", "gpt-6-luna"),),
         )
         self.service.models = [
             {
@@ -1108,7 +1369,7 @@ class TestWorkflow(unittest.TestCase):
         self.service.backend = Mock(dead=False)
         self.gh.pr.side_effect = RuntimeError("GitHub unavailable")
         job = self.store.claim(0) if self.job() else None
-        message = '{"message":"upstream rejected by cyberPolicy"}'
+        message = '{"message":"transient overload"}'
         old = Mock(completed=True, error=message, final=None, schema=None)
         old.result.side_effect = RuntimeError(message)
         self.service.turns[0] = (old, job["id"])
@@ -1176,6 +1437,8 @@ class TestWorkflow(unittest.TestCase):
         self.service.launch(self.store.slots()[0], self.store.job(job["id"]))
         prompt = self.service.backend.start.call_args.args[3]
         self.assertIn(review_instructions(), prompt)
+        self.assertIn("writable and included in the turn's writable roots", prompt)
+        self.assertIn("Never skip these", prompt)
         self.assertIn(job["head"], prompt)
         self.assertIn(job["id"], prompt)
         self.assertEqual(
@@ -1373,7 +1636,12 @@ class TestWorkflow(unittest.TestCase):
         job = self.job()
         self.service.save_result(job, self.store.slots()[0], assessment(job))
         self.service.eligible.add(job["id"])
-        self.gh.submit_review.side_effect = RuntimeError("uncertain POST")
+
+        def uncertain_post(*args, before_post):
+            before_post()
+            raise RuntimeError("uncertain POST")
+
+        self.gh.submit_review.side_effect = uncertain_post
         with self.assertRaises(RuntimeError):
             self.service.publish(self.store.job(job["id"]))
         saved = self.store.job(job["id"])
@@ -1384,6 +1652,48 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(self.store.job(job["id"])["state"], "failed")
         self.assertIn("manual reconciliation", self.store.job(job["id"])["error"])
 
+    def test_reconcile_failed_review_reuses_existing_delivery(self):
+        job = self.job()
+        self.service.save_result(job, self.store.slots()[0], assessment(job))
+        self.store.update(
+            job["id"],
+            state="failed",
+            comment_id=99,
+            review_attempted=1,
+            review_event="APPROVE",
+            error="ambiguous POST",
+        )
+        self.gh.find_review.return_value = {"id": 101}
+
+        recovered = self.service.command("reconcile", {"job_id": job["id"]})
+        self.assertEqual(recovered["state"], "publishing")
+        self.service.publish(self.store.job(job["id"]))
+        recovered = self.store.job(job["id"])
+        self.assertEqual((recovered["state"], recovered["review_id"]), ("done", 101))
+        self.gh.validate_review.assert_called_once()
+        self.gh.submit_review.assert_not_called()
+
+    def test_reconcile_failed_review_without_marker_never_reposts(self):
+        job = self.job()
+        self.service.save_result(job, self.store.slots()[0], assessment(job))
+        self.store.update(
+            job["id"],
+            state="failed",
+            comment_id=99,
+            review_attempted=1,
+            review_event="COMMENT",
+            error="ambiguous POST",
+        )
+        self.gh.pr.return_value["user"] = {"login": "me"}
+        self.gh.find_review.return_value = None
+
+        self.service.command("reconcile", {"job_id": job["id"]})
+        self.service.publish(self.store.job(job["id"]))
+
+        self.assertEqual(self.store.job(job["id"])["state"], "failed")
+        self.gh.submit_review.assert_not_called()
+        self.gh.patch_comment.assert_not_called()
+
     def test_uncertain_post_reconciles_remote_review_after_eligibility_changes(self):
         job = self.job()
         self.gh.evidence.return_value = {}
@@ -1391,7 +1701,12 @@ class TestWorkflow(unittest.TestCase):
         self.service.prepare_review(self.store.slots()[0], self.store.job(job["id"]))
         self.service.save_result(job, self.store.slots()[0], assessment(job))
         self.service.eligible.add(job["id"])
-        self.gh.submit_review.side_effect = RuntimeError("response lost")
+
+        def lost_response(*args, before_post):
+            before_post()
+            raise RuntimeError("response lost")
+
+        self.gh.submit_review.side_effect = lost_response
         with self.assertRaises(RuntimeError):
             self.service.publish(self.store.job(job["id"]))
         # Recreate the coordinator: reconciliation relies on SQLite, not memory.
@@ -1649,6 +1964,89 @@ class TestWorkflow(unittest.TestCase):
                 workspace=self.workspace,
             )
         self.assertEqual([dict(s) for s in self.store.slots()], before)
+
+    def test_review_budget_survives_new_turn_and_stops_automatic_retry(self):
+        job = self.store.claim(0, {self.job()["id"]})
+        self.store.update(job["id"], comment_id=99)
+        self.gh.evidence.return_value = {}
+        self.service.backend = Mock(dead=False)
+        self.service.launch(self.store.slots()[0], self.store.job(job["id"]))
+        current = self.store.job(job["id"])
+        deadline = json.loads(current["data"])["review_deadline_at"]
+        self.assertGreater(deadline, time.time())
+        directory = Path(current["turn_dir"])
+        (directory / "events.jsonl").touch()
+
+        # A fresh native turn has barely started, but its original review has
+        # run out of time. A successful interrupt releases the existing lease.
+        turn = Mock(
+            completed=False,
+            started=time.monotonic(),
+            error=None,
+            directory=directory,
+            session_id="thread-0",
+        )
+
+        def stop():
+            turn.completed = True
+            turn.result.side_effect = RuntimeError('"interrupted"')
+
+        turn.stop.side_effect = stop
+        self.service.turns[0] = (turn, job["id"])
+        self.service.dispatch_control["paused"] = True
+        with patch("mo_bot.service.time.time", return_value=deadline + 1):
+            self.service.tick()
+        stopped = self.store.job(job["id"])
+        self.assertEqual(stopped["state"], "failed")
+        self.assertEqual(stopped["error"], REVIEW_BUDGET_EXHAUSTED)
+        self.assertEqual(stopped["attempts"], 1)
+        turn.stop.assert_called_once()
+        turn.release.assert_called_once()
+        self.assertNotIn(0, self.service.turns)
+        self.gh.submit_review.assert_not_called()
+
+    def test_expired_review_is_not_started_after_restart(self):
+        job = self.job()
+        deadline = time.time() - 10
+        self.store.update(
+            job["id"], data=json.dumps({"review_deadline_at": deadline}), attempts=1
+        )
+        self.service.close()
+        self.service = Service(self.config, github=self.gh, workspace=self.workspace)
+        self.store = self.service.store
+        self.store.slot_update(0, ready=1, session_id="new-thread")
+        claimed = self.store.claim(0, {job["id"]})
+        self.service.backend = Mock(dead=False)
+        self.service.launch(self.store.slots()[0], claimed)
+        self.service.backend.start.assert_not_called()
+        self.gh.pr.assert_not_called()
+        stopped = self.store.job(job["id"])
+        self.assertEqual(stopped["state"], "failed")
+        self.assertEqual(stopped["error"], REVIEW_BUDGET_EXHAUSTED)
+
+    def test_explicit_retry_renews_stopped_review_budget_without_new_session(self):
+        job = self.job()
+        self.store.update(
+            job["id"],
+            state="failed",
+            attempts=3,
+            slot_id=1,
+            error=REVIEW_BUDGET_EXHAUSTED,
+            claim_attempted=1,
+            comment_id=99,
+            data=json.dumps({"review_deadline_at": time.time() - 10}),
+            turn_dir=str(self.root / "previous-attempt"),
+        )
+        sessions = [s["session_id"] for s in self.store.slots()]
+        result = self.service.command("retry_job", {"job_id": job["id"]})
+        self.assertEqual(result["state"], "queued")
+        self.assertIsNone(result["slot_id"])
+        self.assertEqual(result["attempts"], 3)
+        self.assertEqual(result["comment_id"], 99)
+        self.assertEqual(result["data"]["review_recovery_base"], 3)
+        self.assertNotIn("review_deadline_at", result["data"])
+        self.assertEqual([s["session_id"] for s in self.store.slots()], sessions)
+        self.assertIn(job["id"], self.service.eligible)
 
     def test_fresh_review_retry_pins_new_threads_and_retains_identity(self):
         for number, slot in ((1, 0), (2, 1)):
@@ -1919,7 +2317,13 @@ class TestWorkflow(unittest.TestCase):
     def test_publication_failure_does_not_block_other_pr_or_reuse_free_slot(self):
         first = self.job()
         first = self.store.claim(0)
-        self.service.save_result(first, self.store.slots()[0], assessment(first))
+        # A saved result is eligible for publication even after its model budget.
+        self.store.update(
+            first["id"], data=json.dumps({"review_deadline_at": time.time() - 10})
+        )
+        self.service.save_result(
+            self.store.job(first["id"]), self.store.slots()[0], assessment(first)
+        )
         second = self.job(pr=2)
         self.store.update(second["id"], comment_id=99)
         self.service.eligible.update([first["id"], second["id"]])
@@ -1950,6 +2354,7 @@ class TestWorkflow(unittest.TestCase):
         directory = self.root / "artifacts"
         directory.mkdir()
         self.store.update(job["id"], turn_dir=str(directory))
+        (directory / "evidence.json").write_text("{}")
         (directory / "turn.json").write_text(
             json.dumps(
                 {

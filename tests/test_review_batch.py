@@ -216,6 +216,27 @@ class TestReviewBatch(unittest.TestCase):
         self.assertEqual([j["state"] for j in self.store.jobs()], ["queued", "queued"])
         self.service.backend.start.assert_not_called()
 
+    def test_expired_batch_retains_saved_member_and_releases_unfinished_member(self):
+        jobs, turn = self.launch_pair()
+        deadline = json.loads(jobs[0]["data"])["review_deadline_at"]
+        self.assertEqual(deadline, json.loads(jobs[1]["data"])["review_deadline_at"])
+        self.checkpoint(jobs[0])
+        self.service.finish(0, turn, jobs[0]["id"])
+        turn.started = time.monotonic()
+        turn.error = None
+        self.service.dispatch_control["paused"] = True
+        with patch("mo_bot.service.time.time", return_value=deadline + 1):
+            self.service.tick()
+            self.complete(turn, error=RuntimeError('"interrupted"'))
+        turn.stop.assert_called_once()
+        saved = self.store.job(jobs[0]["id"])
+        expired = self.store.job(jobs[1]["id"])
+        self.assertEqual(saved["state"], "publishing")
+        self.assertIsNotNone(saved["result"])
+        self.assertEqual(expired["state"], "failed")
+        self.assertEqual(expired["error"], "review execution budget exhausted")
+        self.assertNotIn(0, self.service.turns)
+
     def test_partial_file_and_omitted_member_never_become_an_approval(self):
         jobs, turn = self.launch_pair()
         path = Path(jobs[0]["turn_dir"]) / "review-result.json"
@@ -351,6 +372,90 @@ class TestReviewBatch(unittest.TestCase):
         self.assertFalse(workspace.clean("0/batch", head=second))
         self.assertTrue(workspace.clean(0, head=first))
         self.assertFalse(workspace.clean("missing", head=first))
+
+    def test_missing_pull_head_fetches_only_the_frozen_commit(self):
+        from mo_bot.codex import Workspace
+
+        repo = self.root / "missing-pr-ref"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    *args,
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+
+        git("init", "-b", "main")
+        git("commit", "--allow-empty", "-m", "base")
+        base = git("rev-parse", "HEAD")
+        git("switch", "-c", "candidate")
+        (repo / "change.txt").write_text("candidate change\n")
+        git("add", "change.txt")
+        git("commit", "-m", "candidate")
+        head = git("rev-parse", "HEAD")
+        git("switch", "main")
+        git(
+            "config",
+            f"url.{repo.as_uri()}.insteadOf",
+            f"https://github.com/{self.config.repository}.git",
+        )
+        workspace = Workspace(replace(self.config, source_dir=repo))
+        job = {"repo": self.config.repository, "pr": 1, "head": head}
+        pr = {"state": "open", "head": {"sha": head}, "base": {"ref": "main"}}
+        directory = self.root / "fallback-review"
+        directory.mkdir()
+        source, merge_base, target = workspace.prepare(0, job, pr, directory)
+        self.assertEqual((merge_base, target), (base, base))
+        self.assertEqual((source / "change.txt").read_text(), "candidate change\n")
+        self.assertIn("+candidate change", (directory / "change.patch").read_text())
+        self.assertTrue(workspace.clean(0, head))
+
+        for invalid in (
+            {**pr, "state": "closed"},
+            {**pr, "head": {"sha": base}},
+            {**pr, "head": {}},
+        ):
+            with self.subTest(pr=invalid), self.assertRaises(SourceChanged):
+                workspace.prepare(0, job, invalid, directory)
+
+        # If the PR ref exists, an unrelated missing base must remain an error.
+        git("update-ref", "refs/pull/1/head", head)
+        with self.assertRaises(RuntimeError):
+            workspace.prepare(0, job, {**pr, "base": {"ref": "deleted"}}, directory)
+
+    def test_missing_pull_head_fallback_requires_a_successful_absence_check(self):
+        from mo_bot.codex import Workspace
+
+        workspace = Workspace(self.config)
+        job = {"repo": self.config.repository, "pr": 1, "head": "a" * 40}
+        pr = {"state": "open", "head": {"sha": job["head"]}, "base": {"ref": "main"}}
+
+        def git(*args, **kwargs):
+            if args[0] == "check-ref-format":
+                return ""
+            if args[0] == "fetch":
+                raise RuntimeError("fetch transport failed")
+            if args[0] == "ls-remote":
+                raise RuntimeError("remote lookup failed")
+            self.fail(f"unexpected git operation: {args}")
+
+        with patch.object(workspace, "git", side_effect=git) as call:
+            with self.assertRaisesRegex(RuntimeError, "remote lookup failed"):
+                workspace.prepare(0, job, pr, self.root)
+        self.assertEqual(
+            [c.args[0] for c in call.call_args_list],
+            ["check-ref-format", "fetch", "ls-remote"],
+        )
 
     def test_review_policy_uses_target_tip_and_ignores_pr_skill_changes(self):
         from dataclasses import replace

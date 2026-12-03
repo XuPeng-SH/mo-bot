@@ -306,6 +306,59 @@ class TestProcInspection(unittest.TestCase):
         mount.write_text("30 10 8:4 / /work ro - ext4 /dev/other rw\n")
         self.assertEqual(inspection._scan(root, {"one", "two"}, proc), set())
 
+    def test_propagated_readonly_mount_still_checks_tasks_and_extra_binds(self):
+        root = Path("/mnt/nvme/state/jobs")
+        proc = self.root.parent / "proc"
+        (proc / "self/ns").mkdir(parents=True)
+        (proc / "self/ns/mnt").symlink_to("mnt:[1]")
+        (proc / "self/mountinfo").write_text(
+            "10 0 8:2 / / rw - ext4 /dev/root rw\n"
+            "154 10 259:1 / /mnt/nvme rw,relatime shared:106 - ext4 /dev/nvme rw\n"
+        )
+        process = proc / "123"
+        (process / "ns").mkdir(parents=True)
+        (process / "fd").mkdir()
+        (process / "ns/mnt").symlink_to("mnt:[2]")
+        (process / "cgroup").write_text("0::/system.slice/example.service\n")
+        (process / "stat").write_text("123 (service) S " + "0 " * 18 + "42\n")
+        mount = process / "mountinfo"
+        propagated = (
+            "164 94 259:1 / /mnt/nvme ro,relatime shared:116 master:106 "
+            "- ext4 /dev/nvme rw\n"
+        )
+        mount.write_text(propagated)
+        self.assertEqual(inspection._scan(root, {"one", "two"}, proc), set())
+        (process / "fd/3").symlink_to(root / "one/cache/data")
+        self.assertEqual(inspection._scan(root, {"one", "two"}, proc), {"one"})
+        (process / "fd/3").unlink()
+        (process / "environ").write_text(f"TMPDIR={root}/two/cache\0")
+        self.assertEqual(inspection._scan(root, {"one", "two"}, proc), {"two"})
+        (process / "environ").unlink()
+        mount.write_text(
+            propagated
+            + "165 164 259:1 /state/jobs/one /tmp/job rw - ext4 /dev/nvme rw\n"
+        )
+        self.assertEqual(inspection._scan(root, {"one", "two"}, proc), {"one"})
+        for changed in (
+            propagated.replace("master:106", "master:107"),
+            propagated.replace("/mnt/nvme", "/different"),
+            propagated.replace("ro,relatime", "rw,relatime"),
+            propagated.replace("/ /mnt/nvme", "/state /mnt/nvme"),
+        ):
+            with self.subTest(mount=changed):
+                mount.write_text(changed)
+                self.assertEqual(
+                    inspection._scan(root, {"one", "two"}, proc), {"one", "two"}
+                )
+        mount.write_text(propagated)
+        before = (42, 2, "0::/system.slice/example.service")
+        after = (43, 2, "0::/system.slice/example.service")
+        with (
+            patch.object(inspection, "_generation", side_effect=[before, after]),
+            self.assertRaisesRegex(OSError, "changed while inspecting"),
+        ):
+            inspection._scan(root, {"one"}, proc)
+
     def test_foreign_namespace_root_bind_protects_all_tasks(self):
         root = Path("/home/user/.local/state/mo-bot/jobs")
         proc = self.root.parent / "proc"

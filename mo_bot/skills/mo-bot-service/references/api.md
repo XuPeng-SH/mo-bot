@@ -25,6 +25,7 @@ Default address: `http://127.0.0.1:8989`. Every request requires `Authorization:
 | `POST /api/jobs/JOB_ID/pause` / `resume` / `retry` with `{}` | Checkpoint pause/resume or reconcile saved publication; worker resume/retry accept optional `{"hint":"…"}` for the next model turn |
 | `POST /api/jobs/JOB_ID/retry` with `{"fresh_session":true}` | Retry a stopped failed unpublished review on the unchanged open head; rotate an idle review thread and reserve it for the same job/comment. Refuses publication uncertainty or existing reviews. CLI: `retry JOB_ID --fresh-session` |
 | `POST /api/jobs/JOB_ID/resolve-review-claim` with `{"head":"FULL_SHA","post_not_sent":true,"reason":"evidence"}` | Explicitly resolve a legacy failed initial claim only when evidence proves no comment POST was sent. Rechecks current head and authenticated markers, records the evidence, and requeues under normal admission. Absence of a marker alone is insufficient. CLI: `resolve-review-claim JOB_ID --head FULL_SHA --post-not-sent --reason 'evidence'` |
+| `POST /api/jobs/JOB_ID/reconcile` with `{}` | Reconcile a publishing worker, or requeue a failed review's saved verdict for the normal publication path to reconcile. |
 | `POST /api/jobs/JOB_ID/cleanup` with `{}` | Cancel stopped task, free resources, retain evidence; uncertain effects are refused |
 | `POST /api/jobs/JOB_ID/rerun` with `{"run_id":123}` | Frozen approved current-head Actions rerun, with cause issues and outbox/budget guards |
 | `POST /api/jobs/JOB_ID/guide` with `{"text":"…"}` | Durable worker task guidance through shared Luna xhigh harness; inspect `data.harness_request` / `harness_result` for eventual action, question or fallback |
@@ -134,7 +135,7 @@ automatic task to forced admission; it does not replay completed or uncertain
 publications. Automatic already-reviewed detection requires an authenticated bot
 review marker matching the exact current head; ordinary reviews do not count.
 The `merge-only-reviewed` exception instead proves that the authenticated marked
-earlier head changed solely by clean default-branch merges, recomputing each tree.
+earlier head changed solely by clean merges from the PR target branch, recomputing each tree.
 Admission retains `reviewed_head`, without publishing a review on the new SHA.
 A new/edited nonempty human comment can admit a distinct same-head contextual round; unchanged discussions coalesce. An automatic contextual assessment can record `unchanged` without a duplicate formal review only when the authenticated exact-head prior review remains valid and the head, discussion and linked-issue inputs still match; force requires a full review. Per-head/context uniqueness and per-job publication fences remain. Force can revive an unclaimed task skipped solely by this rule; prior attempted
 remote effects retain their existing reconciliation fence.

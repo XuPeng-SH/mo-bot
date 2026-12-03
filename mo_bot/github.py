@@ -129,13 +129,30 @@ def discover(config):
             previous = (
                 current_bot_reviews(pr, config.reviewer, current_only=False) or []
             )
-            if previous and pr.get("_defaultBranch"):
+            if previous and (pr.get("baseRef") or pr.get("_defaultBranch")):
                 prior_bot = max(previous, key=lambda r: r.get("submittedAt") or "")
                 reviewed_head = prior_bot["commit"]["oid"]
-                if merge_only is None:
-                    merge_only = MergeOnlyReviews(config)
-                if merge_only.matches(pr, reviewed_head):
-                    state, ci = "excluded", "merge-only-reviewed"
+                timeline = pr.get("timelineItems")
+                target_changes = (
+                    timeline.get("nodes") if isinstance(timeline, dict) else None
+                )
+                reviewed_at = prior_bot.get("submittedAt") or ""
+                if (
+                    isinstance(reviewed_at, str)
+                    and reviewed_at
+                    and isinstance(target_changes, list)
+                    and all(
+                        isinstance(change, dict)
+                        and isinstance(change.get("createdAt"), str)
+                        and bool(change["createdAt"])
+                        and change["createdAt"] < reviewed_at
+                        for change in target_changes
+                    )
+                ):
+                    if merge_only is None:
+                        merge_only = MergeOnlyReviews(config)
+                    if merge_only.matches(pr, reviewed_head):
+                        state, ci = "excluded", "merge-only-reviewed"
         if state == "candidate" and (own_unreviewed or ci.startswith("fresh")):
             candidates.append(
                 {
@@ -451,18 +468,18 @@ class GitHub:
                 "review identity/state mismatch; manual reconciliation required"
             )
 
-    def submit_review(self, job, event, text):
+    def submit_review(self, job, event, text, *, before_post):
         pr = self.pr(job)
         if pr["state"] != "open" or pr["head"]["sha"] != job["head"]:
             raise RuntimeError("PR changed before review submission")
+        body = {
+            "commit_id": job["head"],
+            "event": event,
+            "body": self.render(job, "review", text),
+        }
+        before_post()
         review = self.api(
-            f"repos/{job['repo']}/pulls/{job['pr']}/reviews",
-            method="POST",
-            body={
-                "commit_id": job["head"],
-                "event": event,
-                "body": self.render(job, "review", text),
-            },
+            f"repos/{job['repo']}/pulls/{job['pr']}/reviews", method="POST", body=body
         )
         self.validate_review(review, job, event)
         return review

@@ -57,7 +57,15 @@ class TestFormalReviews(unittest.TestCase):
                     {"state": "open", "head": {"sha": self.job["head"]}},
                     self.review(state),
                 ]
-                result = self.gh.submit_review(self.job, event, "evidence")
+                fence = Mock(
+                    side_effect=lambda: self.assertEqual(
+                        self.gh.api.call_args.args[0], "repos/owner/repo/pulls/1"
+                    )
+                )
+                result = self.gh.submit_review(
+                    self.job, event, "evidence", before_post=fence
+                )
+                fence.assert_called_once()
                 self.assertEqual(result["id"], 12)
                 args, kwargs = self.gh.api.call_args
                 self.assertEqual(args[0], "repos/owner/repo/pulls/1/reviews")
@@ -70,9 +78,21 @@ class TestFormalReviews(unittest.TestCase):
 
     def test_changed_head_fences_post_at_wire_entrypoint(self):
         self.gh.api.return_value = {"state": "open", "head": {"sha": "b" * 40}}
+        fence = Mock()
         with self.assertRaises(RuntimeError):
-            self.gh.submit_review(self.job, "APPROVE", "evidence")
+            self.gh.submit_review(self.job, "APPROVE", "evidence", before_post=fence)
+        fence.assert_not_called()
         self.gh.api.assert_called_once()
+
+    def test_review_fence_failure_never_sends_post(self):
+        self.gh.api.return_value = {"state": "open", "head": {"sha": self.job["head"]}}
+
+        def fence():
+            raise RuntimeError("database unavailable")
+
+        with self.assertRaisesRegex(RuntimeError, "database unavailable"):
+            self.gh.submit_review(self.job, "APPROVE", "evidence", before_post=fence)
+        self.gh.api.assert_called_once_with("repos/owner/repo/pulls/1")
 
     def test_only_authenticated_markers_count_and_duplicates_fail(self):
         owned = self.review()
@@ -146,8 +166,9 @@ class TestOwnPRDiscovery(unittest.TestCase):
         fields = {
             "_defaultBranch": {"name": "main", "oid": "c" * 40},
             "baseRefName": "main",
+            "timelineItems": {"nodes": []},
         }
-        old = self.bot_review(head="b" * 40)
+        old = {**self.bot_review(head="b" * 40), "submittedAt": "2026-11-24T10:00:00Z"}
         with patch("mo_bot.github.MergeOnlyReviews") as proof:
             proof.return_value.matches.return_value = True
             snapshot = self.own_snapshot([old], fields=fields)
@@ -166,6 +187,49 @@ class TestOwnPRDiscovery(unittest.TestCase):
             self.assertEqual(
                 len(self.own_snapshot([manual], fields=fields)["candidates"]), 1
             )
+            proof.assert_not_called()
+
+    def test_release_target_evidence_can_skip_clean_merge_without_default_ref(self):
+        fields = {
+            "baseRefName": "4.2-dev",
+            "baseRef": {"name": "4.2-dev", "target": {"oid": "c" * 40}},
+            "timelineItems": {"nodes": []},
+        }
+        review = {
+            **self.bot_review(head="b" * 40),
+            "submittedAt": "2026-11-24T10:00:00Z",
+        }
+        with patch("mo_bot.github.MergeOnlyReviews") as proof:
+            proof.return_value.matches.return_value = True
+            snapshot = self.own_snapshot([review], fields=fields)
+            self.assertFalse(snapshot["candidates"])
+            self.assertEqual(
+                snapshot["admission"]["1"]["reason"], "merge-only-reviewed"
+            )
+            proof.reset_mock()
+            fields["timelineItems"] = {"nodes": [{"createdAt": "2026-11-24T11:00:00Z"}]}
+            self.assertEqual(
+                len(self.own_snapshot([review], fields=fields)["candidates"]), 1
+            )
+            proof.assert_not_called()
+
+    def test_missing_target_change_history_cannot_skip_a_review(self):
+        fields = {
+            "baseRefName": "main",
+            "baseRef": {"name": "main", "target": {"oid": "c" * 40}},
+        }
+        review = {
+            **self.bot_review(head="b" * 40),
+            "submittedAt": "2026-11-24T10:00:00Z",
+        }
+        with patch("mo_bot.github.MergeOnlyReviews") as proof:
+            proof.return_value.matches.return_value = True
+            for history in (None, {}, {"nodes": None}, {"nodes": [{}]}):
+                with self.subTest(history=history):
+                    fields["timelineItems"] = history
+                    self.assertEqual(
+                        len(self.own_snapshot([review], fields=fields)["candidates"]), 1
+                    )
             proof.assert_not_called()
 
     def test_only_matching_authenticated_review_markers_close_admission(self):
