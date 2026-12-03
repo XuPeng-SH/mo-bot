@@ -168,14 +168,38 @@ class Workspace:
         base_source = f"refs/heads/{base_branch}"
         self.git("check-ref-format", base_source)
         base_ref = f"refs/mo-bot/{self.config.service_id}/review-base/{job['pr']}"
-        self.git(
-            "fetch",
-            "--atomic",
-            "--no-tags",
-            remote,
-            f"+refs/pull/{job['pr']}/head:{ref}",
-            f"+{base_source}:{base_ref}",
-        )
+        pull_ref = f"refs/pull/{job['pr']}/head"
+        try:
+            self.git(
+                "fetch",
+                "--atomic",
+                "--no-tags",
+                remote,
+                f"+{pull_ref}:{ref}",
+                f"+{base_source}:{base_ref}",
+            )
+        except RuntimeError:
+            # Distinguish an absent PR ref from transport and other fetch errors.
+            # Never infer absence from a failed ls-remote call.
+            if self.git("ls-remote", "--refs", remote, pull_ref):
+                raise
+            head = job["head"]
+            if (
+                not re.fullmatch(r"[0-9a-f]{40}", head)
+                or pr.get("state") != "open"
+                or pr.get("head", {}).get("sha") != head
+            ):
+                raise SourceChanged("PR head unavailable or changed during fetch")
+            # Request the frozen object only from the canonical target repository.
+            # The target base and head still advance atomically as on the normal path.
+            self.git(
+                "fetch",
+                "--atomic",
+                "--no-tags",
+                remote,
+                f"+{head}:{ref}",
+                f"+{base_source}:{base_ref}",
+            )
         if self.git("rev-parse", ref) != job["head"]:
             raise SourceChanged("PR head changed during fetch")
         base = self.git("rev-parse", base_ref)
@@ -630,5 +654,28 @@ def broken_session(message):
             "failed to parse rollout",
             "conversation changed identity",
             "review result identity mismatch",
+        )
+    )
+
+
+def model_policy_rejection(message):
+    return "cyberpolicy" in message.lower()
+
+
+def poisoned_session(message):
+    """Contexts that cannot be resumed: resuming replays the same rejected input.
+
+    Policy rejection retires the thread. Failed context compaction leaves the
+    oversized transcript in place, so any permitted retry needs a fresh thread.
+    """
+    lower = message.lower()
+    return model_policy_rejection(message) or any(
+        text in lower
+        for text in (
+            "pre-sampling compact",
+            "context_length_exceeded",
+            "maximum context length",
+            "input is too long",
+            "context window exceeded",
         )
     )

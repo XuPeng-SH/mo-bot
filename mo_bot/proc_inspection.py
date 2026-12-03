@@ -178,7 +178,7 @@ def _filesystem_mappings(root, mountinfo):
     matches = []
     for line in mountinfo.splitlines():
         fields = line.split()
-        if len(fields) < 6:
+        if len(fields) < 6 or "-" not in fields:
             continue
         point = Path(_unescape_mount_path(fields[4]))
         if not point.is_absolute() or (point != root and point not in root.parents):
@@ -194,12 +194,33 @@ def _filesystem_mappings(root, mountinfo):
                 origin,
                 point,
                 fields[0],
+                next(
+                    (
+                        part[7:]
+                        for part in fields[6 : fields.index("-")]
+                        if re.fullmatch(r"shared:[0-9]+", part)
+                    ),
+                    None,
+                ),
             )
         )
     if not matches:
         raise OSError(f"cannot map jobs directory to a filesystem: {root}")
     depth = max(item[0] for item in matches)
     return [item[1:] for item in matches if item[0] == depth]
+
+
+def _inherited_readonly_mount(fields, mapping):
+    device, _, origin, point, _, shared = mapping
+    if len(fields) <= 6 or not shared or "-" not in fields:
+        return False
+    return (
+        fields[2] == device
+        and Path(_unescape_mount_path(fields[3])) == origin
+        and Path(_unescape_mount_path(fields[4])) == point
+        and "ro" in fields[5].split(",")
+        and f"master:{shared}" in fields[6 : fields.index("-")]
+    )
 
 
 def _process_views(process, require_status):
@@ -423,7 +444,7 @@ def _root_identity(process, view, fields, before):
     """Bind an approval to a stable process generation and mount namespace."""
     mounts = _proc_text(view / "mountinfo")
     if not any(
-        len(parts) > 4 and parts[0] == fields[0] and parts[2:5] == fields[2:5]
+        len(parts) > 5 and parts[0] == fields[0] and parts[2:] == fields[2:]
         for parts in (line.split() for line in mounts.splitlines())
     ):
         raise OSError(f"mount changed while inspecting {view}")
@@ -453,7 +474,7 @@ def _scan(root, ids, proc, *, trusted=frozenset(), blockers=None):
         mappings = _filesystem_mappings(root, mountinfo)
     elif proc != Path("/proc"):
         # Synthetic proc fixtures without mount metadata use host-style paths.
-        mappings = [(None, root, Path("/"), Path("/"), None)]
+        mappings = [(None, root, Path("/"), Path("/"), None, None)]
     else:
         raise OSError("cannot read process mount information")
     host_namespace = _proc_link(proc / "self/ns/mnt") if mountinfo else ""
@@ -486,22 +507,29 @@ def _scan(root, ids, proc, *, trusted=frozenset(), blockers=None):
             # PID or namespace changes during that inspection, an approval of
             # the replacement must not be applied to the earlier snapshot.
             generation = None
-            if trusted or blockers is not None:
-                for line in mounts.splitlines():
-                    fields = line.split()
-                    if len(fields) <= 5 or fields[3:5] != ["/", "/"]:
-                        continue
-                    if any(
-                        (device is None or device == fields[2])
-                        and not (
-                            fields[0] == host_id
-                            and host_namespace
-                            and _proc_link(view / "ns/mnt") == host_namespace
+            for line in mounts.splitlines():
+                fields = line.split()
+                if len(fields) <= 5:
+                    continue
+                needs_identity = any(
+                    _inherited_readonly_mount(fields, mapping) for mapping in mappings
+                )
+                if trusted or blockers is not None:
+                    needs_identity = needs_identity or (
+                        fields[3:5] == ["/", "/"]
+                        and any(
+                            (device is None or device == fields[2])
+                            and not (
+                                fields[0] == host_id
+                                and host_namespace
+                                and _proc_link(view / "ns/mnt") == host_namespace
+                            )
+                            for device, _, _, _, host_id, _ in mappings
                         )
-                        for device, _, _, _, host_id in mappings
-                    ):
-                        generation = _generation(process, view)
-                        break
+                    )
+                if needs_identity:
+                    generation = _generation(process, view)
+                    break
             cwd = _proc_link(view / "cwd")
             texts = [cwd, _proc_link(view / "exe")]
             fd_dir = view / "fd"
@@ -552,7 +580,8 @@ def _scan(root, ids, proc, *, trusted=frozenset(), blockers=None):
                     continue
                 mount_root = Path(_unescape_mount_path(fields[3]))
                 mount_point = Path(_unescape_mount_path(fields[4]))
-                for device, jobs_root, _, _, host_id in mappings:
+                for mapping in mappings:
+                    device, jobs_root, _, _, host_id, _ = mapping
                     if device is not None and fields[2] != device:
                         continue
                     # Only the very same mount in the host namespace is known
@@ -565,6 +594,16 @@ def _scan(root, ids, proc, *, trusted=frozenset(), blockers=None):
                     ):
                         continue
                     if mount_root == jobs_root or mount_root in jobs_root.parents:
+                        # A propagated copy of the same host mount at the same
+                        # path is ordinary filesystem visibility. Direct task
+                        # paths and any additional binds remain protected.
+                        if _inherited_readonly_mount(fields, mapping):
+                            if generation is None:
+                                raise OSError(
+                                    f"cannot verify process identity for {view}"
+                                )
+                            _root_identity(process, view, fields, generation)
+                            continue
                         if mount_root == mount_point == Path("/"):
                             if trusted or blockers is not None:
                                 if generation is None:

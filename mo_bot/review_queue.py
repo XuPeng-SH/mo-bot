@@ -12,6 +12,10 @@ query Queue($owner: String!, $repo: String!, $endCursor: String) {
     pullRequests(first: 25, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}, after: $endCursor) {
       nodes {
         number title url isDraft updatedAt headRefOid baseRefName mergeable reviewDecision
+        baseRef { name target { oid } }
+        timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT]) {
+          nodes { ... on BaseRefChangedEvent { createdAt } }
+        }
         author { login }
         labels(first: 100) { nodes { name } }
         reviews(last: 100) { nodes { author { login } body state commit { oid } submittedAt } }
@@ -224,10 +228,10 @@ def classify(
 ) -> tuple[str, str, dict[str, Any] | None]:
     if pr["number"] in exclusions:
         return "excluded", "explicitly-excluded", None
-    if owner_wip(pr, reviewer):
-        return "excluded", "owner-wip", None
     if pr["isDraft"]:
         return "excluded", "draft", None
+    if owner_wip(pr, reviewer):
+        return "excluded", "owner-wip", None
     if (pr.get("author") or {}).get("login") == reviewer:
         return "excluded", "self-authored", None
     green, ci = ci_state(pr, stale_days)

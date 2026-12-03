@@ -68,13 +68,13 @@ status comment and a review. True ambiguous writes remain fenced. Status exposes
 the total `unresolved_claim_count` and retains the oldest 200 such jobs in the
 compact snapshot, in addition to recent and active jobs.
 
-The service retains its marked PR status comment and submits a commit-pinned formal review. New results accept only `request_changes` → `REQUEST_CHANGES` or `approve` → `APPROVE`; saved historical `needs_validation` assessments remain readable and map to `COMMENT`. PRs authored by the configured reviewer or authenticated account receive `COMMENT` for every assessment. Own PRs without an authenticated, marked bot review on the current head are admitted without waiting for CI, while draft/exclusion/mergeability gates still apply. Completed assessments publish independently of CI, mergeability and discovery admission, while live head/discussion checks and publication fences remain enforced. A review POST is fenced durably; uncertain responses are reconciled by authenticated markers, never blindly repeated. Existing completed jobs are not republished. Reviews run against detached frozen checkouts; only diagnostic directories are writable by the model. It is a trusted local automation using the owner's identities, not a multi-tenant security boundary.
+The service retains its marked PR status comment and submits a commit-pinned formal review. New results accept only `request_changes` → `REQUEST_CHANGES` or `approve` → `APPROVE`; saved historical `needs_validation` assessments remain readable and map to `COMMENT`. PRs authored by the configured reviewer or authenticated account receive `COMMENT` for every assessment. Own PRs without an authenticated, marked bot review on the current head are admitted without waiting for CI, while draft/exclusion/mergeability gates still apply. Completed assessments publish independently of CI, mergeability and discovery admission, while live head/discussion checks and publication fences remain enforced. A review POST is fenced durably; uncertain responses are reconciled by authenticated markers, never blindly repeated. Existing completed jobs are not republished. Automatic reviews wait while a PR is a draft; explicit forced reviews retain their existing override. Reviews run against detached frozen checkouts; only diagnostic directories are writable by the model. It is a trusted local automation using the owner's identities, not a multi-tenant security boundary.
 
 User systemd deployments need their outbound proxy environment explicitly configured when required. `KillMode=control-group` prevents orphaned model/tool work on restart. To survive the last logout, user lingering must be enabled by the machine administrator (`loginctl enable-linger USER`); the current machine denied this operation for xupeng.
 
 Automatic review skips a new head when an authenticated marked bot review covers
 an earlier head and every subsequent first-parent commit is a clean merge from
-the repository's default branch (normally `main`). Git recomputes each merge tree
+the PR's target branch (for example, `main` or `4.2-dev`). Git recomputes each merge tree
 to verify that no edits were added inside the merge. Conflict resolutions, new
 feature commits, merges from other branches, and unavailable proof keep normal
 review admission. Discovery reports `merge-only-reviewed` and the original
@@ -284,8 +284,9 @@ Repair retains its WIP restriction. Automatic tasks wait through the existing
 source-preserving retry path; removing the label permits normal admission.
 Operator-paused tasks still require explicit resume. Existing active review jobs
 are promoted to forced admission without duplicating work; completed reviews and
-uncertain publication are not replayed. New or edited nonempty human discussion
-can admit a separate review round on the same head; unchanged discussion coalesces.
+uncertain publication are not replayed. An already-attempted publication is
+reconciled even if the PR becomes draft or WIP. New or edited nonempty human
+discussion can admit a separate review round on the same head; unchanged discussion coalesces.
 The reviewer receives all paginated PR comments, inline replies and formal reviews
 with a chronological index. Before accepting a decision, the coordinator verifies
 a discussion-assessment ledger covering every nonempty item, including dispositions,

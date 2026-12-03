@@ -67,6 +67,22 @@ class TestMergeOnlyReviews(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), before)
         self.assertEqual((self.root / "untracked").read_text(), "keep")
 
+    def test_release_pr_uses_its_own_live_base_ref(self):
+        self.git("branch", "4.2-dev", self.base)
+        self.git("checkout", "main")
+        main_only = self.commit("main-only", "default-branch-only change")
+        self.git("checkout", "feature")
+        release_pr = {
+            "baseRefName": "4.2-dev",
+            "baseRef": {"name": "4.2-dev", "target": {"oid": self.base}},
+            "_defaultBranch": {"name": "main", "oid": main_only},
+            "baseRefOid": self.reviewed,
+        }
+        self.assertTrue(self.matches(**release_pr))
+        self.assertFalse(self.matches(**{**release_pr, "baseRef": None}))
+        self.git("merge", "--no-edit", "main")
+        self.assertFalse(self.matches(**release_pr))
+
     def test_new_work_before_or_after_merge_requires_review(self):
         self.commit("new", "new work after merge")
         self.assertFalse(self.matches())

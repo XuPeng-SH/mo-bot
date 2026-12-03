@@ -1,4 +1,4 @@
-"""Prove that a reviewed head changed only by clean default-branch merges."""
+"""Prove that a reviewed head changed only by clean merges from the PR target branch."""
 
 import logging
 import re
@@ -32,11 +32,18 @@ class MergeOnlyReviews:
 
     def matches(self, pr, reviewed_head):
         head = pr.get("headRefOid")
-        default = pr.get("_defaultBranch") or {}
-        base = default.get("oid")
+        if "baseRef" in pr:
+            # Use the target's live tip from this discovery snapshot.
+            # baseRefOid can still point to an older base recorded by GitHub.
+            ref = pr["baseRef"] or {}
+            base = (ref.get("target") or {}).get("oid")
+        else:
+            # Older discovery providers only supply default-branch evidence.
+            ref = pr.get("_defaultBranch") or {}
+            base = ref.get("oid")
         if (
-            not default.get("name")
-            or pr.get("baseRefName") != default["name"]
+            not ref.get("name")
+            or pr.get("baseRefName") != ref["name"]
             or not all(
                 isinstance(s, str) and SHA.fullmatch(s)
                 for s in (head, base, reviewed_head)

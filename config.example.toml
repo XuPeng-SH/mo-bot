@@ -20,6 +20,8 @@ reasoning_effort = "xhigh"
 exclude = []
 stale_ci_days = 14
 max_recoveries = 2
+# Review execution budget from the first model turn through automatic retries.
+# Worker stages continue to use this value as their per-turn limit.
 job_timeout_seconds = 7200
 command_timeout_seconds = 45
 minimum_free_gib = 20

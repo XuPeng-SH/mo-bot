@@ -17,6 +17,8 @@ from .codex import (
     SourceChanged,
     Workspace,
     broken_session,
+    poisoned_session,
+    model_policy_rejection,
     stop_owned,
     completed_result,
 )
@@ -52,7 +54,7 @@ from .review_queue import (
     automatic_review_not_before,
     owner_wip,
 )
-from .review_batch import ReviewBatch, turn_jobs
+from .review_batch import REVIEW_BUDGET_EXHAUSTED, ReviewBatch, turn_jobs
 
 
 LOG = logging.getLogger("mo-bot")
@@ -233,6 +235,12 @@ class Service:
         self.artifacts = Artifacts(config.state_dir)
         self.eligible = set()
         self.last_error = None
+        self.disk_free_bytes = shutil.disk_usage(config.state_dir).free
+        self.disk_space_blocked = (
+            self.disk_free_bytes < config.minimum_free_gib * 1024**3
+        )
+        if self.disk_space_blocked:
+            LOG.warning("dispatch paused: insufficient disk space")
         self.next_scan = 0.0
         self.cooldown = 0.0
         self.stopping = False
@@ -369,17 +377,47 @@ class Service:
             status = admission.get(str(job["pr"]), {})
             metadata = json.loads(job["metadata"]) if job["kind"] == "review" else {}
             forced_review = metadata.get("forced")
-            if status.get("reason") == "owner-wip" and not forced_review:
+            if (
+                job["kind"] == "review"
+                and job["error"] == "draft"
+                and (forced_review or status.get("reason") != "draft")
+            ):
+                self.store.update(job["id"], error=None, retry_at=0)
+            draft_review = (
+                job["kind"] == "review"
+                and not forced_review
+                and status.get("reason") == "draft"
+            )
+            if draft_review or (
+                status.get("reason") == "owner-wip" and not forced_review
+            ):
+                wait_reason = "draft" if draft_review else "owner-wip"
                 self.eligible.discard(job["id"])
+                if draft_review and job["state"] != "reviewing":
+                    self.store.update(job["id"], error="draft")
                 for turn, key in self.turns.values():
                     if job["id"] in turn_jobs(turn, key):
-                        turn.error = "owner-wip"
+                        turn.error = wait_reason
                         turn.stop()
                 continue
             if job["kind"] == "work":
                 continue  # Worker validates immutable identities per phase/effect.
             reason = None
             if heads.get(str(job["pr"])) != job["head"]:
+                if forced_review:
+                    try:
+                        live = self.github.pr(job)
+                        unchanged = (
+                            live["state"] == "open"
+                            and live["head"]["sha"] == job["head"]
+                        )
+                    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                        # A stale snapshot or a failed lookup is not proof of closure.
+                        self.eligible.add(job["id"])
+                        continue
+                    if unchanged:
+                        self.eligible.add(job["id"])
+                        continue
                 reason = "PR closed or head changed"
             elif (
                 not forced_review
@@ -484,9 +522,9 @@ class Service:
                     )
             queued = self.store.job(key)
             if queued:
-                if (
-                    queued["state"] == "queued"
-                    and queued["error"] == "author-review-cooldown"
+                if queued["state"] == "queued" and queued["error"] in (
+                    "author-review-cooldown",
+                    "draft",
                 ):
                     self.store.update(key, error=None, retry_at=0)
                 self.eligible.add(key)
@@ -538,13 +576,28 @@ class Service:
             self.next_scan = time.monotonic() + min(60, self.config.poll_seconds)
             LOG.warning("review discovery blocked: %s", error)
 
+    @staticmethod
+    def review_budget_expired(job):
+        if job["kind"] != "review":
+            return False
+        deadline = json.loads(job["data"]).get("review_deadline_at")
+        return deadline is not None and time.time() >= deadline
+
     def prepare_review(self, slot, job, source_slot=None):
+        if self.review_budget_expired(job):
+            self.store.update(
+                job["id"], state="failed", slot_id=None, error=REVIEW_BUDGET_EXHAUSTED
+            )
+            return
         slot_id = slot["id"]
         source_slot = slot_id if source_slot is None else source_slot
         pr = self.github.pr(job)
-        if owner_wip(pr, self.config.reviewer) and not json.loads(job["metadata"]).get(
-            "forced"
-        ):
+        metadata = json.loads(job["metadata"])
+        if pr.get("draft") and not metadata.get("forced"):
+            self.eligible.discard(job["id"])
+            self.store.update(job["id"], state="queued", slot_id=None, error="draft")
+            return
+        if owner_wip(pr, self.config.reviewer) and not metadata.get("forced"):
             self.eligible.discard(job["id"])
             self.store.update(
                 job["id"], state="queued", slot_id=None, error="owner-wip"
@@ -568,7 +621,6 @@ class Service:
                 job["id"], state="superseded", error="PR changed before dispatch"
             )
             return
-        metadata = json.loads(job["metadata"])
         if not metadata.get("forced"):
             policy_config = (
                 Config.load(self.config_path) if self.config_path else self.config
@@ -859,13 +911,19 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
         directory = prepared["directory"]
         data = json.loads(job["data"])
         data.pop("review_batch", None)
+        data.setdefault(
+            "review_deadline_at", time.time() + self.config.job_timeout_seconds
+        )
+        if time.time() >= data["review_deadline_at"]:
+            self.store.update(
+                job["id"], state="failed", slot_id=None, error=REVIEW_BUDGET_EXHAUSTED
+            )
+            return
+        prompt = review_instructions() + "\n" + prepared["prompt"]
+        (directory / "review-prompt.txt").write_text(prompt)
         self.store.update(job["id"], turn_dir=str(directory), data=json.dumps(data))
         turn = self.backend.start(
-            slot,
-            directory,
-            prepared["workspace"],
-            review_instructions() + "\n" + prepared["prompt"],
-            SCHEMA,
+            slot, directory, prepared["workspace"], prompt, SCHEMA
         )
         self.turns[slot["id"]] = (turn, job["id"])
         self.refresh_status()
@@ -876,17 +934,51 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
             job["id"],
         )
 
+    @staticmethod
+    def continuation_prompt(previous, directory):
+        """Rebind a native turn to the same frozen review inputs in its own directory."""
+        directory.mkdir(parents=True)
+        for name in (
+            "change.patch",
+            "change-stat.txt",
+            "review-plan.md",
+            "discussion-assessment.json",
+        ):
+            source = previous / name
+            if source.is_file() and not source.is_symlink():
+                shutil.copyfile(source, directory / name)
+        policy = previous / "review-policy"
+        if policy.is_dir() and not policy.is_symlink():
+            shutil.copytree(policy, directory / policy.name, symlinks=True)
+        evidence = json.loads((previous / "evidence.json").read_text())
+        base = evidence.get("review_base", {})
+        if base.get("policy_entry"):
+            base["policy_entry"] = str(
+                directory / Path(base["policy_entry"]).relative_to(previous)
+            )
+        (directory / "evidence.json").write_text(json.dumps(evidence, indent=2))
+        prompt = (previous / "review-prompt.txt").read_text()
+        prompt = prompt.replace(str(previous), str(directory))
+        (directory / "review-prompt.txt").write_text(prompt)
+        return prompt + (
+            "\nContinue the same review. Prior validation receipts are in "
+            f"{previous}. Use {directory} for current evidence and output files."
+        )
+
     def model_fallback_for(self, slot, job, turn, message):
+        data = json.loads(job["data"])
         if (
-            not turn.completed
+            self.dispatch_control["paused"]
+            or not turn.completed
             or turn.error != message
+            or model_policy_rejection(message)
+            or self.review_budget_expired(job)
             or job["kind"] != "review"
             or slot["role"] != "review"
             or turn.__dict__.get("review_jobs")
             or slot["pool_index"] == self.config.python_sdk_review_slot
         ):
             return None
-        data = json.loads(job["data"])
         if data.get("model_fallback_attempt") == job["attempts"]:
             return None
         return next(
@@ -938,14 +1030,13 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
             return False
         if not is_current:
             return False
+        # Do not create a new attempt or consume its fallback budget until
+        # the previous turn's remote tools have actually stopped.
+        turn.release()
         data = json.loads(job["data"])
         data["model_fallback_attempt"] = job["attempts"]
         directory = self.job_dir(job) / f"model-fallback-{time.time_ns()}"
-        prompt = (turn.directory / "prompt.txt").read_text() + (
-            "\nThe coordinator changed model after the previous turn failed. "
-            "Continue the SAME job. Recover previous evidence from "
-            f"{turn.directory}; do not repeat completed checks unnecessarily."
-        )
+        prompt = self.continuation_prompt(turn.directory, directory)
         self.store.update(
             job["id"],
             turn_dir=str(directory),
@@ -953,7 +1044,6 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
             error=None,
         )
         try:
-            turn.release()
             self.turns.pop(slot_id, None)
             selected = dict(slot, model=model, effort=effort)
             replacement = self.backend.start(
@@ -988,6 +1078,8 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
         return True
 
     def process_model_recoveries(self):
+        if self.dispatch_control["paused"]:
+            return
         now = time.monotonic()
         for slot_id, recovery in list(self.model_recoveries.items()):
             if self.model_recoveries.get(slot_id) is not recovery:
@@ -1014,6 +1106,8 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                 )
             ):
                 self.model_recoveries.pop(slot_id, None)
+                continue
+            if current is not None and current[0].stopping_at:
                 continue
             if current is None:
                 self.model_recoveries.pop(slot_id, None)
@@ -1108,16 +1202,16 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                 raise ValueError("unchanged requires a reason and validation")
         if job["turn_dir"]:
             directory = Path(job["turn_dir"])
-            evidence_path = directory / "evidence.json"
-            if evidence_path.exists():
-                rows = json.loads(evidence_path.read_text()).get("discussion_index")
-                if rows and any(row["body"].strip() for row in rows):
-                    ledger_path = directory / "discussion-assessment.json"
-                    if not ledger_path.exists():
-                        raise ValueError(
-                            "discussion-assessment.json is required before a review decision"
-                        )
-                    validate_ledger(rows, json.loads(ledger_path.read_text()))
+            rows = json.loads((directory / "evidence.json").read_text()).get(
+                "discussion_index"
+            )
+            if rows and any(row["body"].strip() for row in rows):
+                ledger_path = directory / "discussion-assessment.json"
+                if not ledger_path.exists():
+                    raise ValueError(
+                        "discussion-assessment.json is required before a review decision"
+                    )
+                validate_ledger(rows, json.loads(ledger_path.read_text()))
         envelope = {
             "assessment": result,
             "model": actual_model or slot["model"],
@@ -1210,7 +1304,19 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                 self.model_fallback_for(slot, job, turn, message) if job else None
             )
             if fallback:
-                fallback_started = self.start_model_fallback(slot, job, turn, fallback)
+                try:
+                    fallback_started = self.start_model_fallback(
+                        slot, job, turn, fallback
+                    )
+                except CleanupPending:
+                    cleanup_pending = True
+                    return
+                except (OSError, ValueError, RuntimeError, KeyError) as fallback_error:
+                    LOG.warning(
+                        "model fallback could not continue job=%s: %s",
+                        key,
+                        fallback_error,
+                    )
                 if fallback_started:
                     return
             if not turn.completed:
@@ -1221,10 +1327,21 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                 and "modified" in message
             ):
                 self.workspace.quarantine(slot_id)
-            if isinstance(error, SourceChanged) or broken_session(message):
+            if (
+                isinstance(error, SourceChanged)
+                or broken_session(message)
+                or poisoned_session(message)
+            ):
                 self.store.slot_update(
                     slot_id, session_id=None, ready=0, generation=slot["generation"] + 1
                 )
+                if poisoned_session(message):
+                    LOG.warning(
+                        "session retired after non-resumable failure slot=%s job=%s: %s",
+                        slot_id,
+                        key,
+                        message[:200],
+                    )
             if job and job["kind"] == "work":
                 if isinstance(error, SourceChanged) or job["state"] == "canceling":
                     self.worker.fail(job, error)
@@ -1233,14 +1350,17 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
             elif slot["role"] == "classifier":
                 self.worker.classifier_failed(slot_id, error)
             elif job:
+                expired = self.review_budget_expired(job)
                 state = (
                     "superseded"
                     if job["state"] == "canceling"
                     else (
                         "queued"
-                        if message == "owner-wip"
+                        if message in ("owner-wip", "draft")
                         or (
-                            job["attempts"]
+                            not expired
+                            and not model_policy_rejection(message)
+                            and job["attempts"]
                             - json.loads(job["data"]).get("review_recovery_base", 0)
                             <= self.config.max_recoveries
                             and not isinstance(error, SourceChanged)
@@ -1251,13 +1371,15 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                 self.store.update(
                     key,
                     state=state,
-                    error=message,
-                    slot_id=slot_id
-                    if job["kind"] == "work" and state == "queued"
-                    else None,
+                    error=(
+                        REVIEW_BUDGET_EXHAUSTED
+                        if expired
+                        and state == "failed"
+                        and not model_policy_rejection(message)
+                        else message
+                    ),
+                    slot_id=None,
                 )
-                if job["kind"] == "work" and state != "queued":
-                    self.store.dispose_evidence(job, state)
             if not job and slot["role"] != "classifier":
                 self.cooldown = time.monotonic() + 60
             if job and self.store.job(key)["state"] == "queued":
@@ -1313,10 +1435,17 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                 self.store.update(job["id"], error=None, retry_at=0)
             return
         pr = self.github.pr(job)
-        forced = json.loads(job["metadata"]).get("forced")
-        if owner_wip(pr, self.config.reviewer) and not forced:
-            self.store.update(job["id"], error="owner-wip", retry_at=time.time() + 60)
-            return
+        metadata = json.loads(job["metadata"])
+        forced = metadata.get("forced")
+        if not job["review_attempted"] and not forced:
+            if pr.get("draft"):
+                self.store.update(job["id"], error="draft", retry_at=time.time() + 60)
+                return
+            if owner_wip(pr, self.config.reviewer):
+                self.store.update(
+                    job["id"], error="owner-wip", retry_at=time.time() + 60
+                )
+                return
         if pr["state"] != "open" or pr["head"]["sha"] != job["head"]:
             self.github.patch_comment(
                 job,
@@ -1333,7 +1462,6 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
         # Discovery eligibility selects new model work, not completed reports.
         # CI failure, merge conflicts or a discovery refresh must not withhold
         # an assessment. Live head/context checks and write fences still apply.
-        metadata = json.loads(job["metadata"])
         if not job["review_attempted"]:
             base_branch = metadata.get("review_base_branch")
             if not base_branch and job["attempts"]:
@@ -1490,8 +1618,12 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
         else:
             # Persist the fence BEFORE the non-idempotent POST. On an uncertain
             # response, reconcile authenticated markers; never blindly POST again.
-            self.store.update(job["id"], review_attempted=1)
-            review = self.github.submit_review(job, event, text)
+            review = self.github.submit_review(
+                job,
+                event,
+                text,
+                before_post=lambda: self.store.update(job["id"], review_attempted=1),
+            )
         self.store.update(job["id"], review_id=review["id"], review_attempted=1)
         review_url = review.get("html_url") or (
             f"https://github.com/{job['repo']}/pull/{job['pr']}"
@@ -1618,6 +1750,7 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
             job["dispatchable"] = (
                 job["state"] == "queued"
                 and not self.dispatch_control["paused"]
+                and not self.disk_space_blocked
                 and not job["data"].get("paused")
                 and not harness_waiting
                 and job["id"] in self.eligible
@@ -1632,6 +1765,8 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                     if job["data"].get("paused")
                     else "service draining"
                     if self.dispatch_control["paused"]
+                    else "insufficient disk space"
+                    if self.disk_space_blocked
                     else "semantic harness coordination"
                     if harness_waiting
                     else "active task for same PR"
@@ -1710,6 +1845,16 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
             for j in jobs
             if j["attention_required"]
         ]
+        if self.disk_space_blocked:
+            alerts.append(
+                {
+                    "kind": "disk_space_low",
+                    "job_id": None,
+                    "reason": "Insufficient disk space for new tasks",
+                    "free_bytes": self.disk_free_bytes,
+                    "required_bytes": self.config.minimum_free_gib * 1024**3,
+                }
+            )
         alerts += [
             {
                 "kind": "worker_discovery_blocked",
@@ -1738,6 +1883,11 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                 "service_id": self.config.service_id,
                 "last_error": self.last_error,
                 "scratch_cleanup": dict(self.artifacts.status),
+                "disk_space": {
+                    "free_bytes": self.disk_free_bytes,
+                    "required_bytes": self.config.minimum_free_gib * 1024**3,
+                    "dispatch_blocked": self.disk_space_blocked,
+                },
                 "updated_at": time.time(),
                 "backend_alive": bool(self.backend and not self.backend.dead),
                 "unresolved_claim_count": self.store.unresolved_claim_count(),
@@ -1943,8 +2093,29 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
             return row
         if action == "reconcile":
             job = self.store.job(args.get("job_id"))
+            if (
+                job
+                and job["kind"] == "review"
+                and (
+                    job["state"] in ("failed", "publishing")
+                    or (job["state"] == "done" and job["review_id"])
+                )
+                and job["review_attempted"]
+                and job["review_event"]
+                and job["result"]
+                and job["comment_id"]
+            ):
+                # Reuse the normal publication path and its remote-write fence.
+                # Repeating this command must not reset an existing retry.
+                if job["state"] == "failed":
+                    self.store.update(
+                        job["id"], state="publishing", error=None, retry_at=0
+                    )
+                return self.command("job", {"job_id": job["id"]})
             if not job or job["kind"] != "work" or job["state"] != "publishing":
-                raise ValueError("reconcile requires a publishing worker job")
+                raise ValueError(
+                    "reconcile requires a publishing worker or an attempted review"
+                )
             return self.worker.reconcile(job)
         if action == "resolve_review_claim":
             return self.resolve_review_claim(args)
@@ -2074,18 +2245,23 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                         error="head changed during model switch",
                     )
                     job = None
+                elif self.review_budget_expired(job):
+                    self.store.update(
+                        job["id"],
+                        state="failed",
+                        slot_id=None,
+                        error=REVIEW_BUDGET_EXHAUSTED,
+                    )
+                    job = None
             self.store.slot_update(slot["id"], model=model, effort=effort)
             selected = next(s for s in self.store.slots() if s["id"] == slot["id"])
             if job:
                 # Same job/head/comment; resume frozen evidence in the SAME thread.
                 old = current[0]
                 directory = self.job_dir(job) / f"model-switch-{time.time_ns()}"
-                prompt = (old.directory / "prompt.txt").read_text() + (
-                    f"\nThe coordinator interrupted the previous turn to change model. Continue the SAME job. "
-                    f"Recover previous evidence from {old.directory}; do not repeat completed checks unnecessarily."
-                )
-                self.store.update(job["id"], turn_dir=str(directory))
                 try:
+                    prompt = self.continuation_prompt(old.directory, directory)
+                    self.store.update(job["id"], turn_dir=str(directory))
                     turn = self.backend.start(
                         selected,
                         directory,
@@ -2211,9 +2387,14 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                         )
                         existing_job = self.store.job(key)
             if existing_job:
-                skipped_merge = (
+                recoverable = (
                     existing_job["state"] == "superseded"
-                    and existing_job["error"] == "merge-only-reviewed"
+                    and existing_job["error"]
+                    in (
+                        "merge-only-reviewed",
+                        "PR closed or head changed",
+                        "PR changed before dispatch",
+                    )
                     and not existing_job["claim_attempted"]
                     and not existing_job["review_attempted"]
                     and not existing_job["comment_id"]
@@ -2221,12 +2402,12 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                 )
                 if (
                     existing_job["state"] in ("queued", "reviewing", "publishing")
-                    or skipped_merge
+                    or recoverable
                 ):
                     metadata = json.loads(existing_job["metadata"])
                     metadata["forced"] = True
                     update = {"metadata": json.dumps(metadata)}
-                    if skipped_merge:
+                    if recoverable:
                         update.update(state="queued", error=None, retry_at=0)
                     if existing_job["error"] in (
                         "owner-wip",
@@ -2235,7 +2416,7 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                         update.update(error=None, retry_at=0)
                     self.store.update(key, **update)
                     self.eligible.add(key)
-                return {"enqueued": skipped_merge, "job": dict(self.store.job(key))}
+                return {"enqueued": recoverable, "job": dict(self.store.job(key))}
             remote = self.github.find_comment(
                 {
                     "id": key,
@@ -2358,6 +2539,16 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
         self.harness.poll()
         if self.stopping:
             return
+        self.disk_free_bytes = shutil.disk_usage(self.config.state_dir).free
+        disk_space_blocked = (
+            self.disk_free_bytes < self.config.minimum_free_gib * 1024**3
+        )
+        if disk_space_blocked != self.disk_space_blocked:
+            if disk_space_blocked:
+                LOG.warning("dispatch paused: insufficient disk space")
+            else:
+                LOG.info("dispatch resumed: sufficient disk space")
+        self.disk_space_blocked = disk_space_blocked
         # Maintenance must not depend on Codex being available: reclaiming disk
         # may itself be necessary to start/recover the backend.
         try:
@@ -2403,17 +2594,19 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
         for slot_id, (turn, key) in list(self.turns.items()):
             if turn.session_id:
                 self.store.slot_update(slot_id, session_id=turn.session_id)
-            job = self.store.job(key) if key else None
+            members = [self.store.job(k) for k in turn_jobs(turn, key)]
             size = (turn.directory / "events.jsonl").stat().st_size
             role = self.store.db.execute(
                 "SELECT role FROM slots WHERE id=?", (slot_id,)
             ).fetchone()[0]
             timeout = 120 if role == "classifier" else self.config.job_timeout_seconds
+            if not turn.completed and any(
+                job["state"] == "reviewing" and self.review_budget_expired(job)
+                for job in members
+            ):
+                turn.error = turn.error or REVIEW_BUDGET_EXHAUSTED
             if (
-                any(
-                    self.store.job(k)["state"] == "canceling"
-                    for k in turn_jobs(turn, key)
-                )
+                any(job["state"] == "canceling" for job in members)
                 or turn.error
                 or size > 64 * 1024 * 1024
                 or time.monotonic() - turn.started > timeout
@@ -2454,11 +2647,7 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
             except Exception as error:
                 self.store.update(job["id"], retry_at=time.time() + 60)
                 LOG.warning("terminal comment blocked job=%s: %s", job["id"], error)
-        if (
-            shutil.disk_usage(self.config.state_dir).free
-            < self.config.minimum_free_gib * 1024**3
-        ):
-            LOG.warning("dispatch paused: insufficient disk space")
+        if self.disk_space_blocked:
             return
         for slot in self.store.slots():
             if self.backend.dead or self.stopping:
@@ -2660,6 +2849,12 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
             )
         if "fresh_session" in args and type(args["fresh_session"]) is not bool:
             raise ValueError("fresh_session must be a boolean")
+        if (
+            job["kind"] == "review"
+            and action in ("resume_job", "retry_job")
+            and model_policy_rejection(job["error"] or "")
+        ):
+            raise ValueError("review was blocked by model safety policy")
         if args.get("fresh_session"):
             if (
                 action != "retry_job"
@@ -2708,6 +2903,7 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
             )
             if slot is None:
                 raise ValueError("no idle unreserved review slot")
+            data.pop("review_deadline_at", None)
             data.update(
                 paused=False,
                 review_recovery_base=job["attempts"],
@@ -2942,6 +3138,28 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                 raise ValueError(
                     "failed workspace needs explicit preservation/cleanup before resume"
                 )
+            # A stopped, unpublished review can receive a new execution budget.
+            # Publication recovery and uncertain claims keep their existing fences.
+            renew_review = (
+                job["kind"] == "review"
+                and (
+                    (action == "retry_job" and job["state"] == "failed")
+                    or (
+                        action == "resume_job"
+                        and job["state"] == "queued"
+                        and data.get("paused")
+                    )
+                )
+                and not job["result"]
+                and not job["review_attempted"]
+                and not job["review_id"]
+                and not job["review_event"]
+                and not data.get("manual_reconciliation")
+                and (not job["claim_attempted"] or job["comment_id"])
+            )
+            if renew_review:
+                data.pop("review_deadline_at", None)
+                data["review_recovery_base"] = job["attempts"]
             data.update(paused=False, recoveries=0)
             if guidance:
                 data["operator_hint"] = guidance
@@ -2961,6 +3179,7 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                 data=json.dumps(data),
                 error=None,
                 retry_at=0,
+                **({"slot_id": None} if renew_review else {}),
             )
             if (
                 job["state"] == "publishing"

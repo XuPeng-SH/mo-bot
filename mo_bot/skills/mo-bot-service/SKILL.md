@@ -34,7 +34,8 @@ and repair. Explicit review enqueue overrides review policy filters, including
 WIP, draft, exclusion, CI and already-reviewed admission, through launch and
 publication. Repair retains its WIP restriction. Automatic tasks wait with their
 source/assessment retained; label removal allows normal admission again.
-Operator-paused tasks still need explicit resume.
+Already-attempted publication is reconciled even if the PR becomes draft or WIP;
+it is never reposted blindly. Operator-paused tasks still need explicit resume.
 
 `[review.author_review_delays]` maps case-insensitive GitHub author logins to
 minutes to wait after the PR head commit. The table is reloaded during discovery
@@ -65,7 +66,7 @@ execution history when checking which rules ran.
 Full reviews return `request_changes` or `approve`. An automatic same-head discussion follow-up with a verified prior review may return `unchanged` after assessing the new context; the coordinator retains that assessment and updates the status without posting a duplicate formal review. Forced reviews always run the full review. Actionable defects and demonstrated unmet required validation contracts map to `REQUEST_CHANGES`; supported approvals map to `APPROVE`. Historical `needs_validation` assessments remain readable and map to `COMMENT`. Own PRs without an authenticated, marked bot review on the current head are admitted without waiting for CI; draft/exclusion/mergeability gates still apply. Reviews on older heads do not suppress a new commit. Own PRs receive `COMMENT` regardless of assessment because GitHub prevents self-approval and self-requested changes. A completed failed check/status admits repair while sibling checks/workflows are running, subject to the existing target fence and evidence deduplication. A completed legacy comment-only job is not replayed. Each new result produces at most one marked formal review plus its existing status comment.
 
 Automatic discovery skips `merge-only-reviewed` heads when an authenticated,
-marked earlier bot review is followed solely by clean default-branch merges.
+marked earlier bot review is followed solely by clean merges from the PR target branch.
 Git recomputes each merge tree; conflict resolutions, extra edits, other feature
 commits, or missing proof retain normal review admission. The admission entry
 retains `reviewed_head`; this is not a published review or validation of the new
@@ -113,11 +114,16 @@ turn's `checks/` directory. Correlate those and retained logs with claimed UT,
 race and static checks; do not judge execution from artifact filenames alone.
 
 `status.scratch_cleanup` reports automatic task scratch reclamation and errors.
-Terminal task `tmp` and shared Go `cache` are detached only after live-turn and
-process/bind-mount checks, then removed in the background. Failures retry every
-minute and after restart, including while dispatch is drained. Source, task
-logs/results/evidence, SQLite and reusable session history are retained. Keep
-needed validation logs outside scratch; failed-task reentry rebuilds caches.
+`status.disk_space` reports free bytes, the configured threshold, and whether
+new dispatch is blocked. The service emits a disk alert while below the threshold
+and resumes dispatch when enough space is available. Terminal task `tmp` and Go
+`cache` are detached only after live-turn and process/bind-mount checks, then
+removed in the background. A verified read-only propagation of the host mount at
+the same path is treated as inherited visibility; explicit task references and
+other binds remain protected. Failures retry every minute and after restart,
+including while dispatch is drained. Source, task logs/results/evidence, SQLite
+and reusable session history are retained. Keep needed validation logs outside
+scratch; failed-task reentry rebuilds caches.
 
 For “在 review 什么 / 进展 / 之前 review 了哪些 / 结果”, use `mo-botctl status` and `mo-botctl jobs` first. These return compact summaries; use `mo-botctl job JOB_ID` for full immutable evidence, data and assessment. Map each session's `job_id` to job `target_type/target_number/kind/phase/head/state`;
 `state=reviewing` means an executing task, including issue work; only
@@ -195,6 +201,14 @@ Do not delete ownership records or start a duplicate service. Nodes retry with
 backoff; one remote outage does not restart other sessions. Changing endpoints
 refuses active/affine slots and replaces idle identity. Restart is required for
 transport configuration changes.
+
+A review's `job_timeout_seconds` budget starts with its first model turn. It
+covers automatic retries, backoff and model switches. Expiry stops unfinished
+review work through the existing cleanup path. Saved publication results keep
+their existing retry path. An explicit retry of a stopped unpublished review
+can renew its budget. Use `--fresh-session` when the old conversation also needs
+replacement. Model safety rejections terminate the review and do not trigger
+model fallback.
 
 ## Blocked tasks and controlled recovery
 
