@@ -284,8 +284,9 @@ Repair retains its WIP restriction. Automatic tasks wait through the existing
 source-preserving retry path; removing the label permits normal admission.
 Operator-paused tasks still require explicit resume. Existing active review jobs
 are promoted to forced admission without duplicating work; completed reviews and
-uncertain publication are not replayed. New or edited nonempty human discussion
-can admit a separate review round on the same head; unchanged discussion coalesces.
+uncertain publication are not replayed. An already-attempted publication is
+reconciled even if the PR becomes draft or WIP. New or edited nonempty human
+discussion can admit a separate review round on the same head; unchanged discussion coalesces.
 The reviewer receives all paginated PR comments, inline replies and formal reviews
 with a chronological index. Before accepting a decision, the coordinator verifies
 a discussion-assessment ledger covering every nonempty item, including dispositions,

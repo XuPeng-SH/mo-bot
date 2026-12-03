@@ -1435,13 +1435,17 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                 self.store.update(job["id"], error=None, retry_at=0)
             return
         pr = self.github.pr(job)
-        forced = json.loads(job["metadata"]).get("forced")
-        if pr.get("draft") and not forced:
-            self.store.update(job["id"], error="draft", retry_at=time.time() + 60)
-            return
-        if owner_wip(pr, self.config.reviewer) and not forced:
-            self.store.update(job["id"], error="owner-wip", retry_at=time.time() + 60)
-            return
+        metadata = json.loads(job["metadata"])
+        forced = metadata.get("forced")
+        if not job["review_attempted"] and not forced:
+            if pr.get("draft"):
+                self.store.update(job["id"], error="draft", retry_at=time.time() + 60)
+                return
+            if owner_wip(pr, self.config.reviewer):
+                self.store.update(
+                    job["id"], error="owner-wip", retry_at=time.time() + 60
+                )
+                return
         if pr["state"] != "open" or pr["head"]["sha"] != job["head"]:
             self.github.patch_comment(
                 job,
@@ -1458,7 +1462,6 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
         # Discovery eligibility selects new model work, not completed reports.
         # CI failure, merge conflicts or a discovery refresh must not withhold
         # an assessment. Live head/context checks and write fences still apply.
-        metadata = json.loads(job["metadata"])
         if not job["review_attempted"]:
             base_branch = metadata.get("review_base_branch")
             if not base_branch and job["attempts"]:
@@ -2093,18 +2096,25 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
             if (
                 job
                 and job["kind"] == "review"
-                and job["state"] == "failed"
+                and (
+                    job["state"] in ("failed", "publishing")
+                    or (job["state"] == "done" and job["review_id"])
+                )
                 and job["review_attempted"]
                 and job["review_event"]
                 and job["result"]
                 and job["comment_id"]
             ):
                 # Reuse the normal publication path and its remote-write fence.
-                self.store.update(job["id"], state="publishing", error=None, retry_at=0)
+                # Repeating this command must not reset an existing retry.
+                if job["state"] == "failed":
+                    self.store.update(
+                        job["id"], state="publishing", error=None, retry_at=0
+                    )
                 return self.command("job", {"job_id": job["id"]})
             if not job or job["kind"] != "work" or job["state"] != "publishing":
                 raise ValueError(
-                    "reconcile requires a publishing worker or failed review"
+                    "reconcile requires a publishing worker or an attempted review"
                 )
             return self.worker.reconcile(job)
         if action == "resolve_review_claim":

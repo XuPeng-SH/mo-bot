@@ -1667,11 +1667,22 @@ class TestWorkflow(unittest.TestCase):
 
         recovered = self.service.command("reconcile", {"job_id": job["id"]})
         self.assertEqual(recovered["state"], "publishing")
+        # A lost command response can be retried without resetting backoff or
+        # producing any GitHub writes.
+        self.store.update(job["id"], retry_at=12345)
+        recovered = self.service.command("reconcile", {"job_id": job["id"]})
+        self.assertEqual(recovered["state"], "publishing")
+        self.assertEqual(recovered["retry_at"], 12345)
+        self.gh.submit_review.assert_not_called()
+        self.gh.patch_comment.assert_not_called()
         self.service.publish(self.store.job(job["id"]))
         recovered = self.store.job(job["id"])
         self.assertEqual((recovered["state"], recovered["review_id"]), ("done", 101))
         self.gh.validate_review.assert_called_once()
         self.gh.submit_review.assert_not_called()
+        recovered = self.service.command("reconcile", {"job_id": job["id"]})
+        self.assertEqual((recovered["state"], recovered["review_id"]), ("done", 101))
+        self.gh.patch_comment.assert_called_once()
 
     def test_reconcile_failed_review_without_marker_never_reposts(self):
         job = self.job()
@@ -1683,8 +1694,10 @@ class TestWorkflow(unittest.TestCase):
             review_attempted=1,
             review_event="COMMENT",
             error="ambiguous POST",
+            metadata=json.dumps({**candidate(), "forced": False}),
         )
         self.gh.pr.return_value["user"] = {"login": "me"}
+        self.gh.pr.return_value["draft"] = True
         self.gh.find_review.return_value = None
 
         self.service.command("reconcile", {"job_id": job["id"]})
@@ -1722,6 +1735,46 @@ class TestWorkflow(unittest.TestCase):
         self.gh.submit_review.assert_called_once()
         self.gh.validate_review.assert_called_once()
         self.assertEqual(len(self.store.jobs()), 1)
+
+    def test_uncertain_post_reconciles_after_pr_becomes_draft_or_wip(self):
+        for number, wait_reason in enumerate(("draft", "owner-wip"), start=1):
+            with self.subTest(wait_reason=wait_reason):
+                job = self.job(pr=number)
+                self.store.update(
+                    job["id"],
+                    metadata=json.dumps({**candidate(pr=number), "forced": False}),
+                    comment_id=99,
+                )
+                self.service.save_result(job, self.store.slots()[0], assessment(job))
+                self.gh.pr.return_value = {
+                    "state": "open",
+                    "head": {"sha": job["head"]},
+                    "base": {"ref": "main", "sha": "b" * 40},
+                    "user": {"login": "me"},
+                }
+                self.gh.find_review.return_value = None
+
+                def lost_response(*args, before_post):
+                    before_post()
+                    raise RuntimeError("response lost")
+
+                self.gh.submit_review.side_effect = lost_response
+                before = self.gh.submit_review.call_count
+                with self.assertRaises(RuntimeError):
+                    self.service.publish(self.store.job(job["id"]))
+                self.assertTrue(self.store.job(job["id"])["review_attempted"])
+
+                self.gh.find_review.return_value = {"id": 100 + number}
+                if wait_reason == "draft":
+                    self.gh.pr.return_value["draft"] = True
+                else:
+                    self.gh.pr.return_value["labels"] = [{"name": "do-not-merge/wip"}]
+                self.service.publish(self.store.job(job["id"]))
+                recovered = self.store.job(job["id"])
+                self.assertEqual(
+                    (recovered["state"], recovered["review_id"]), ("done", 100 + number)
+                )
+                self.assertEqual(self.gh.submit_review.call_count, before + 1)
 
     def test_retarget_replaces_unpublished_context_review_with_full_review(self):
         c = {**candidate(), "context_review": True, "forced": False}

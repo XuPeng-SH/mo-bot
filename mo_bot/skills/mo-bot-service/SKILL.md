@@ -34,7 +34,8 @@ and repair. Explicit review enqueue overrides review policy filters, including
 WIP, draft, exclusion, CI and already-reviewed admission, through launch and
 publication. Repair retains its WIP restriction. Automatic tasks wait with their
 source/assessment retained; label removal allows normal admission again.
-Operator-paused tasks still need explicit resume.
+Already-attempted publication is reconciled even if the PR becomes draft or WIP;
+it is never reposted blindly. Operator-paused tasks still need explicit resume.
 
 `[review.author_review_delays]` maps case-insensitive GitHub author logins to
 minutes to wait after the PR head commit. The table is reloaded during discovery
