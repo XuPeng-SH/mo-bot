@@ -46,6 +46,16 @@ class TestFormalReviews(unittest.TestCase):
             self.gh.create_comment(self.job, before_post=fence)
         self.gh.api.assert_not_called()
 
+    def test_worker_claim_does_not_assert_a_review_is_running(self):
+        job = {**self.job, "kind": "work"}
+        self.gh.create_comment(job, before_post=lambda: None)
+        body = self.gh.api.call_args.kwargs["body"]["body"]
+        self.assertNotIn("Review in progress", body)
+        self.assertEqual(
+            self.gh.owned_marker({"user": {"login": "me"}, "body": body}, job)["state"],
+            "accepted",
+        )
+
     def test_submit_pins_commit_and_uses_formal_review_endpoint(self):
         for event, state in (
             ("APPROVE", "APPROVED"),

@@ -1553,7 +1553,7 @@ Return every schema field. causes holds independently proven environment/flaky a
         )
         prompt += "\nFor issue tasks, covered_issues must exactly list every issue number in frozen evidence. For PR repair tasks, covered_issues is empty. Do not advance while a member issue is omitted.\n"
         if meta.get("delivery"):
-            prompt += "\nThis external PR was explicitly assigned by the operator. Source-read admission is already resolved by the scheduler; do not require authorship or source-fork write permission to analyze, repair or validate. The scheduler will publish a new branch on its owned fork and a linked repair PR targeting the original author's branch. All Git/GitHub operations remain scheduler-owned. Address the frozen local_reviews as well as public comments and CI evidence; verify findings causally.\n"
+            prompt += "\nThis external PR was explicitly assigned by the operator. Source-read admission is already resolved by the scheduler; do not require authorship or source-fork write permission to analyze, repair or validate. The scheduler will publish a new branch on its owned fork and a linked repair PR targeting the original author's branch. Git metadata changes and GitHub writes remain scheduler-owned; read-only evidence access is allowed. Address the frozen local_reviews as well as public comments and CI evidence; verify findings causally.\n"
         if data.get("coordinator_feedback"):
             prompt += (
                 "\nCoordinator feedback from the previous attempt; resolve the handoff or report its concrete blocker:\n"

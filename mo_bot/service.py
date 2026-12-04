@@ -163,7 +163,7 @@ class Service:
             config.worker_sessions,
             config.classifier_sessions,
         )
-        for slot in self.store.slots():
+        for slot in self.store.slots(include_disabled=True):
             override = next(
                 (
                     s

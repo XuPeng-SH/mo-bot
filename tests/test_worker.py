@@ -3161,6 +3161,24 @@ class TestWorker(unittest.TestCase):
             "remote-thread",
         )
 
+    def test_disabled_worker_rebinds_configured_node_before_reenable(self):
+        self.s.store.resize_pool("worker", 0)
+        config = replace(
+            self.s.config,
+            nodes=({"name": "remote", "ssh": "host", "codex": "/opt/codex"},),
+            session_overrides=({"role": "worker", "slot": 0, "node": "remote"},),
+        )
+        self.s.close()
+        self.s = Service(config, github=self.gh, workspace=self.ws)
+        slot = next(
+            s for s in self.s.store.slots(include_disabled=True) if s["id"] == 2
+        )
+        self.assertEqual(slot["node"], "remote")
+        self.assertIsNone(slot["session_id"])
+        self.assertEqual(slot["ready"], 0)
+        result = self.s.command("resize_pool", {"role": "worker", "sessions": 1})
+        self.assertEqual(result["slots"][0]["node"], "remote")
+
     def test_own_inline_feedback_and_external_copied_marker_are_evidence(self):
         self.gh.threads_data = [
             {
