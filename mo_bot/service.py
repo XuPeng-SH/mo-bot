@@ -163,7 +163,7 @@ class Service:
             config.worker_sessions,
             config.classifier_sessions,
         )
-        for slot in self.store.slots(include_disabled=True):
+        for slot in self.store.slots():
             override = next(
                 (
                     s
@@ -2033,12 +2033,21 @@ This is attempt {attempt} of the SAME logical job; consult earlier attempt artif
                     else "local",
                 }
             reactivated = [
-                s["id"]
+                s
                 for s in self.store.slots(include_disabled=True)
                 if s["role"] == role and not s["enabled"] and s["pool_index"] < count
             ]
+            for slot in reactivated:
+                settings = defaults[slot["pool_index"]]
+                if slot["id"] in self.turns and self.store.node_binding_changed(
+                    slot, settings["node"], settings["endpoint"]
+                ):
+                    raise ValueError(
+                        f"cannot move active session {slot['id']} to a different node"
+                    )
             self.store.resize_pool(role, count, defaults)
-            for slot_id in reactivated:
+            for slot in reactivated:
+                slot_id = slot["id"]
                 if slot_id not in self.turns:
                     # It may have been disabled during backend/service restart;
                     # resume its native thread before dispatch, retaining identity.
