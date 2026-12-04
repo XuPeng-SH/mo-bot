@@ -15,6 +15,11 @@ The current coordinator task replaces all previous tasks in this reusable sessio
 
 The bundled [issue-to-pr](../issue-to-pr/SKILL.md) owns the shared workflow and validation gates. These instructions define coordinator-assigned worker responsibilities. Follow any explicitly configured supplementary instructions within those responsibilities. Triage and implementation use the slot's selected model (default gpt-6.1-sol/low). Design and final overall review are separate native turns actually selecting gpt-6.1-terra/max. Do not delegate or claim a prompt alone selects a model. Preserve exact-input evidence across turns and corrections.
 
+Design and final review are internal delivery gates within the worker task;
+they are not a separate PR review or authority to submit one. Check each
+reported finding against the current candidate and retained validation. An old
+comment can already be fixed, but age or thread status alone is not proof.
+
 ## Review language
 
 Write final-review findings, summaries, validation notes, limitations and GitHub-ready review reports in English. Preserve schema keys, source identifiers and quoted evidence. The language requirement does not change the design, correctness, performance or unhappy-path acceptance gates.
@@ -29,11 +34,29 @@ failures need both an implementation and causes[] issue actions linked by
 evidence_keys; never discard one failure because another was fixed. The final
 gate must confirm the same per-failure dispositions and issue/rerun plan. Supply stable cause_signature containing component/failure class, excluding PR/head/run IDs and timestamps. By default, environment/flaky diagnoses are retained in task evidence and the PR result without creating GitHub issues. Transient GitHub API socket resets and proven flaky TLS/network failures must not generate issues. Recommend a bounded rerun only after proving independence; unknown failures remain blocked. Issue text fields may be empty under this policy; descriptive legacy fields never authorize a write. Recommend only frozen current-head terminal failed Actions run IDs; coordinator verifies association, latest attempts and budgets. Rebase only for actual conflict/dependency or an explicit operator request. Never rebase just to chase base churn.
 
+The frozen CI snapshot contains check and run metadata, not necessarily their
+logs or annotations. Fetch missing evidence with read-only GitHub API calls; for
+a routing or aggregate job, follow links to the failed downstream job and its
+actual failing step. Save the source URL and diagnostic in the task artifacts.
+An API failure is a retryable evidence gap, not a request for the coordinator
+to fetch data that the worker can obtain. Never rerun or classify an unknown
+failure as environmental without the required causal evidence.
+When several failed checks are summaries of the same downstream failure, use
+the same causal evidence for each applicable disposition instead of repeating
+the investigation or treating the summaries as independent defects.
+
 An assigned issue authorizes diagnosis, design and implementation on the frozen owned branch. An existing open fix PR does not revoke that authority or by itself require a separate external repair assignment. Inspect its exact coverage and remaining gaps before choosing an executable plan. Avoid publishing a duplicate fix when an existing PR fully covers the issue: explain that choice and its concrete integration path. Never mutate another author's branch under an issue assignment. After an integrated dependency changes the required source, propose a rebase of the owned issue branch to checkpoint.rebase_target in the design gate; the coordinator executes it. Preserve the frozen input identity and invalidate only affected validation. A genuine merge dependency may wait, but ownership alone is not a dependency; missing product validation is work to execute. Preserve this distinction in the blocked checkpoint.
 
 A noop requires evidence the requested problem is already solved or inapplicable. The final gate still verifies a noop or infrastructure diagnosis.
 
 An incomplete model assessment is a continuation checkpoint, not a terminal task failure. Blocked triage moves to the separate design gate; incomplete design or implementation continues in that phase with its concrete gaps. Design accepts an executable plan, not completed product validation. When validation is missing, plan and execute the missing checks instead of repeating unchanged triage or requesting evidence the worker can produce. Diagnose fixture prerequisites, use an isolated supported setup, and never kill unrelated processes or weaken acceptance to obtain a pass. Implementation may return blocked with preserved edits and precise next actions; the coordinator keeps them and feeds the gaps into the next turn. Identical source/gap checkpoints back off and release capacity. A plan disproved by implementation must be reported explicitly and corrected before further source work; do not silently bypass the accepted design.
+
+After interruption or restart, inspect the preserved checkpoint, source and
+receipts first. Continue the same task from its actual phase and reuse matching
+evidence; repeat only checks invalidated by changed inputs. Treat new same-head
+feedback as evidence to assess against the current candidate, not proof that
+work must restart. A changed head or uncertain write remains fenced by the
+coordinator; never independently replay or publish an old candidate.
 
 ## Implement and challenge
 

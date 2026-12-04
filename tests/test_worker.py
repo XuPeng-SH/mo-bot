@@ -3161,6 +3161,87 @@ class TestWorker(unittest.TestCase):
             "remote-thread",
         )
 
+    def test_disabled_worker_rebinds_configured_node_before_reenable(self):
+        self.s.store.resize_pool("worker", 0)
+        self.s.store.resize_pool("review", 0)
+        config = replace(
+            self.s.config,
+            nodes=({"name": "remote", "ssh": "host", "codex": "/opt/codex"},),
+            session_overrides=(
+                {"role": "worker", "slot": 0, "node": "remote"},
+                {"role": "review", "slot": 0, "node": "remote"},
+            ),
+        )
+        self.s.close()
+        self.s = Service(config, github=self.gh, workspace=self.ws)
+        slots = {s["id"]: s for s in self.s.store.slots(include_disabled=True)}
+        self.assertEqual(
+            (slots[0]["node"], slots[0]["session_id"]), ("local", "thread-0")
+        )
+        slot = slots[2]
+        self.assertEqual(slot["node"], "local")
+        self.assertEqual(slot["session_id"], "thread-2")
+        result = self.s.command("resize_pool", {"role": "worker", "sessions": 1})
+        self.assertEqual(result["slots"][0]["node"], "remote")
+        self.assertIsNone(result["slots"][0]["session_id"])
+        self.assertEqual(result["slots"][0]["ready"], 0)
+
+    def test_enabling_leased_worker_cannot_move_node_or_change_capacity(self):
+        job = self.job()
+        self.s.store.update(job["id"], state="queued", slot_id=2)
+        self.s.store.resize_pool("worker", 0)
+        self.s.config = replace(
+            self.s.config,
+            nodes=({"name": "remote", "ssh": "host", "codex": "/opt/codex"},),
+            session_overrides=({"role": "worker", "slot": 0, "node": "remote"},),
+        )
+        with self.assertRaisesRegex(ValueError, "leased"):
+            self.s.command("resize_pool", {"role": "worker", "sessions": 1})
+        slot = next(
+            s for s in self.s.store.slots(include_disabled=True) if s["id"] == 2
+        )
+        self.assertEqual(
+            (slot["enabled"], slot["node"], slot["session_id"]),
+            (0, "local", "thread-2"),
+        )
+        self.assertEqual(self.s.store.capacity("worker"), 0)
+
+    def test_resize_rolls_back_earlier_rebindings_when_later_slot_is_leased(self):
+        job = self.job()
+        self.s.store.update(job["id"], state="queued", slot_id=3)
+        self.s.store.resize_pool("worker", 0)
+        self.s.config = replace(
+            self.s.config,
+            nodes=({"name": "remote", "ssh": "host", "codex": "/opt/codex"},),
+            session_overrides=(
+                {"role": "worker", "slot": 0, "node": "remote"},
+                {"role": "worker", "slot": 1, "node": "remote"},
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "leased"):
+            self.s.command("resize_pool", {"role": "worker", "sessions": 2})
+        slots = {s["id"]: s for s in self.s.store.slots(include_disabled=True)}
+        self.assertEqual(
+            (slots[2]["enabled"], slots[2]["node"], slots[2]["session_id"]),
+            (0, "local", "thread-2"),
+        )
+        self.assertEqual(self.s.store.capacity("worker"), 0)
+
+    def test_reenabling_busy_worker_cannot_move_its_node(self):
+        self.s.store.resize_pool("worker", 0)
+        self.s.config = replace(
+            self.s.config,
+            nodes=({"name": "remote", "ssh": "host", "codex": "/opt/codex"},),
+            session_overrides=({"role": "worker", "slot": 0, "node": "remote"},),
+        )
+        self.s.turns[2] = (Mock(), None)
+        try:
+            with self.assertRaisesRegex(ValueError, "active"):
+                self.s.command("resize_pool", {"role": "worker", "sessions": 1})
+        finally:
+            self.s.turns.pop(2)
+        self.assertEqual(self.s.store.capacity("worker"), 0)
+
     def test_own_inline_feedback_and_external_copied_marker_are_evidence(self):
         self.gh.threads_data = [
             {

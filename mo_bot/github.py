@@ -413,7 +413,14 @@ class GitHub:
 
     def create_comment(self, job, *, before_post):
         """Create an already-reconciled claim, fencing only at the write boundary."""
-        body = self.render(job, "reviewing", "Review in progress.")
+        if dict(job).get("kind") == "work":
+            body = self.render(
+                job,
+                "accepted",
+                "Work task accepted. It may be running, queued or waiting for evidence; check mo-bot for current status.",
+            )
+        else:
+            body = self.render(job, "reviewing", "Review in progress.")
         # The caller has already read authenticated markers. Persist the fence
         # after all read-only preparation and immediately before the POST. A
         # crash or uncertain POST remains fenced until explicit reconciliation.

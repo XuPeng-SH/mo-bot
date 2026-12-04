@@ -91,12 +91,17 @@ class Store:
         ):
             raise ValueError("invalid pool role or session count")
         with self.db:
+            existing = {
+                slot["pool_index"]: slot
+                for slot in self.db.execute("SELECT * FROM slots WHERE role=?", (role,))
+            }
             self.db.execute("UPDATE slots SET enabled=0 WHERE role=?", (role,))
             for index in range(count):
-                row = self.db.execute(
-                    "SELECT id FROM slots WHERE role=? AND pool_index=?", (role, index)
-                ).fetchone()
+                row = existing.get(index)
+                settings = (defaults or {}).get(index, {})
                 if row:
+                    if not row["enabled"] and settings.get("endpoint"):
+                        self._bind_node(row, settings["node"], settings["endpoint"])
                     self.db.execute(
                         "UPDATE slots SET enabled=1 WHERE id=?", (row["id"],)
                     )
@@ -104,7 +109,6 @@ class Store:
                     slot_id = self.db.execute(
                         "SELECT COALESCE(MAX(id),-1)+1 FROM slots"
                     ).fetchone()[0]
-                    settings = (defaults or {}).get(index, {})
                     self.db.execute(
                         "INSERT INTO slots(id,role,pool_index,enabled,model,effort,node) VALUES(?,?,?,1,?,?,?)",
                         (
@@ -603,29 +607,35 @@ class Store:
 
     def bind_node(self, slot, node, identity):
         """A conversation ID is meaningful only on its original endpoint."""
+        with self.db:
+            self._bind_node(slot, node, identity)
+
+    def node_binding_changed(self, slot, node, identity):
         key = f"slot_endpoint:{slot['id']}"
         previous = self.db.execute(
             "SELECT value FROM meta WHERE key=?", (key,)
         ).fetchone()
-        changed = slot["node"] != node or (previous and previous[0] != identity)
-        with self.db:
-            if changed:
-                leased = self.db.execute(
-                    "SELECT 1 FROM jobs WHERE slot_id=? AND (state IN ('reviewing','canceling') OR (kind='work' AND state IN ('queued','publishing')))",
-                    (slot["id"],),
-                ).fetchone()
-                if leased:
-                    raise ValueError(
-                        f"cannot move leased session {slot['id']} to a different node"
-                    )
-                self.db.execute(
-                    "UPDATE slots SET session_id=NULL,ready=0,generation=generation+1,node=? WHERE id=?",
-                    (node, slot["id"]),
+        return bool(slot["node"] != node or (previous and previous[0] != identity))
+
+    def _bind_node(self, slot, node, identity):
+        key = f"slot_endpoint:{slot['id']}"
+        if self.node_binding_changed(slot, node, identity):
+            leased = self.db.execute(
+                "SELECT 1 FROM jobs WHERE slot_id=? AND (state IN ('reviewing','canceling') OR (kind='work' AND state IN ('queued','publishing')))",
+                (slot["id"],),
+            ).fetchone()
+            if leased:
+                raise ValueError(
+                    f"cannot move leased session {slot['id']} to a different node"
                 )
             self.db.execute(
-                "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (key, identity),
+                "UPDATE slots SET session_id=NULL,ready=0,generation=generation+1,node=? WHERE id=?",
+                (node, slot["id"]),
             )
+        self.db.execute(
+            "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, identity),
+        )
 
     def claim(self, slot: int, eligible=None, *, companion_of=None):
         with self.db:
